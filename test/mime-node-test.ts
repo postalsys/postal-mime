@@ -1080,6 +1080,65 @@ test('MimeNode - a multipart without a boundary is read as plain text', async ()
     assert.strictEqual(nested.text, 'inner text\nempty boundary');
 });
 
+test('MimeNode - a multipart whose boundary matches no line is read as plain text', async () => {
+    // Python keeps such a body as the payload and flags StartBoundaryNotFoundDefect
+    const body = '--used\r\nContent-Type: text/plain\r\n\r\nthe only text\r\n--used--\r\n';
+    const email = await PostalMime.parse('Content-Type: multipart/mixed; boundary="declared"\r\n\r\n' + body);
+    assert.strictEqual(email.text, body.replace(/\r\n/g, '\n'));
+    assert.strictEqual(email.html, undefined);
+    assert.deepStrictEqual(email.attachments, []);
+
+    // a terminator alone opens no part either, the text before it is the body
+    const terminated = await PostalMime.parse(
+        'Content-Type: multipart/mixed; boundary=b\r\n\r\nbefore the terminator\r\n--b--\r\nepilogue\r\n'
+    );
+    assert.strictEqual(terminated.text, 'before the terminator');
+
+    // the body is decoded by the transfer encoding and the charset the multipart declares
+    const encoded = await PostalMime.parse(
+        'Content-Type: multipart/mixed; boundary=b; charset=iso-8859-1\r\n' +
+            'Content-Transfer-Encoding: quoted-printable\r\n\r\ncaf=E9\r\n'
+    );
+    assert.strictEqual(encoded.text, 'café\n');
+
+    // a nested multipart ended by its parent's delimiter, the parts around it unchanged
+    const nested = await PostalMime.parse(
+        'Content-Type: multipart/mixed; boundary=b\r\n\r\n' +
+            '--b\r\nContent-Type: multipart/alternative; boundary=declared\r\n\r\n--used\r\ninner text\r\n' +
+            '--b\r\nContent-Type: text/plain\r\n\r\nsecond part\r\n' +
+            '--b\r\nContent-Type: application/octet-stream; name=a.bin\r\n\r\nbytes\r\n' +
+            '--b--\r\n'
+    );
+    assert.strictEqual(nested.text, '--used\ninner text\nsecond part');
+    assert.strictEqual(nested.attachments.length, 1);
+    assert.strictEqual(nested.attachments[0].filename, 'a.bin');
+
+    // a multipart with parts keeps its preamble out of the text, as before
+    const withParts = await PostalMime.parse(
+        'Content-Type: multipart/mixed; boundary=b\r\n\r\npreamble\r\n' +
+            '--b\r\nContent-Type: text/plain\r\n\r\npart text\r\n--b--\r\n'
+    );
+    assert.strictEqual(withParts.text, 'part text');
+
+    // a nested multipart reusing the boundary of its parent has no parts and no body
+    const reused = await PostalMime.parse(
+        'Content-Type: multipart/mixed; boundary=b\r\n\r\n' +
+            '--b\r\nContent-Type: multipart/alternative; boundary=b\r\n\r\n' +
+            '--b\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n'
+    );
+    assert.strictEqual(reused.text, 'hello');
+
+    // a multipart with no parts and an empty body adds nothing, as before
+    const empty = await PostalMime.parse(
+        'Content-Type: multipart/mixed; boundary=b\r\n\r\n' +
+            '--b\r\nContent-Type: text/html\r\n\r\n<p>hi</p>\r\n' +
+            '--b\r\nContent-Type: multipart/related; boundary=c\r\n\r\n--c--\r\n' +
+            '--b--\r\n'
+    );
+    assert.strictEqual(empty.text, undefined);
+    assert.strictEqual(empty.html, '<p>hi</p>');
+});
+
 test('MimeNode - the line after a whitespace-only line is a header when it looks like one', async () => {
     // the same reading of "looks like a header" as processHeaders, whitespace before the
     // colon included, so a line does not switch from header to body because of what preceded
