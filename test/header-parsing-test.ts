@@ -727,6 +727,24 @@ test('a line break in an RFC 2231 filename is folded into a space', async () => 
     assert.strictEqual(email.attachments[0].filename, 'line break.txt');
 });
 
+test('a line break in an RFC 2231 calendar method is folded into a space', async () => {
+    // the raw header had its line breaks folded before it got here, so a method that
+    // smuggles them in through RFC 2231 encoding is folded the same way, see foldLineBreaks
+    const headers = [
+        "Content-Type: text/calendar; method*=utf-8''request%0D%0Ax",
+        "Content-Type: text/calendar; method*=utf-8''request%0Ax",
+        "Content-Type: text/calendar; method*=utf-8''request%0Dx",
+        "Content-Type: text/calendar; method*=utf-8''request%0D%0A%0D%0Ax",
+        "Content-Type: text/calendar; method*0*=utf-8''request%0D; method*1*=%0Ax",
+        "Content-Type: application/ics; method*=utf-8''request%0D%0Ax"
+    ];
+
+    for (const header of headers) {
+        const email = await PostalMime.parse(`${header}\r\n\r\nx`);
+        assert.strictEqual(email.attachments[0].method, 'REQUEST X', header);
+    }
+});
+
 test('a line break in an RFC 2231 boundary still makes the boundary unmatchable', async () => {
     // Folding the boundary would turn a message that has no parts for any other parser into
     // one with parts here, and hand a scanner evasion to whoever hid them
