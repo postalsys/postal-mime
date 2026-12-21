@@ -11,8 +11,13 @@ const TOKEN_DIRTY = 4;
 const TOKEN_ESCAPES = 8;
 /** The text run opens on a character an escaping backslash in front of it has escaped */
 const TOKEN_STARTS_ESCAPED = 16;
+/**
+ * The value of a text run outside quoted strings and comments has a control character or a
+ * line break that is no fold in its interior, which the value leaves out or reads as a space
+ */
+const TOKEN_BROKEN = 32;
 /** The text run held a control character other than a line break or a tab, left out of its value */
-const TOKEN_CONTROL = 32;
+const TOKEN_CONTROL = 64;
 
 /**
  * The tokens of an address field, kept as offsets into it.
@@ -109,6 +114,13 @@ class TokenList {
     }
 
     /**
+     * Whether the value of a text run is joined across a character that ended it, see TOKEN_BROKEN
+     */
+    broken(index: number): boolean {
+        return (this.slots[index * 3] & TOKEN_BROKEN) !== 0;
+    }
+
+    /**
      * Whether a control character was left out of the value of a token
      */
     hasControl(index: number): boolean {
@@ -127,55 +139,42 @@ class TokenList {
     }
 }
 
-type AddressState = 'text' | 'address' | 'comment';
-
 /**
- * Any whitespace, the test for an angle-addr that needs recovering
+ * Parts collected for a single address. `address` and `text` are lists of strings while
+ * the tokens are walked and are joined into single strings before the address object is
+ * built, which is why the two are left untyped
  */
-const HAS_WHITESPACE = /\s/;
-
-/**
- * An addr-spec that carries its whitespace legally, inside a quoted local part. The
- * optional tail is the malformed shape: a real mailbox with wreckage trailing it.
- */
-const QUOTED_LOCAL_ADDR = /^("(?:[^"\\]|\\[\s\S])*"@\S+)(?:\s+([\s\S]+))?$/;
-
-/**
- * One run holding a single '@' and no whitespace, the shape an addr-spec has to have
- */
-const ADDR_SPEC = /^[^@\s]+@[^@\s]+$/;
-
-/**
- * The same with a domain literal for the domain, which may hold an '@' of its own
- */
-const LITERAL_ADDR_SPEC = /^[^@\s]+@\[[^[\]\\\s]*\]$/;
-
-/**
- * The '@' and domain that follow a quoted local part in the same run
- */
-const QUOTED_LOCAL_DOMAIN = /^@(?:[^@\s"]+|\[[^[\]\\\s]*\])$/;
-
-/**
- * Whether a whitespace free run reads as an addr-spec under the strict grammar
- *
- * @param value Run to check
- * @return true when it does
- */
-function isAddrSpec(value: string): boolean {
-    return ADDR_SPEC.test(value) || LITERAL_ADDR_SPEC.test(value);
+interface AddressParts {
+    address: any;
+    comment: string[];
+    text: any;
+    textWasQuoted: boolean[];
+    /** Whether a text run ends in a dot outside any quotes, the separator of obs-local-part */
+    textEndsDot: boolean[];
+    /**
+     * For a text run that is a quoted local part followed by the unquoted '@' and domain of
+     * an addr-spec, '"user"@example.com', the length of the local part, -1 otherwise
+     */
+    quotedLocalAt: number[];
+    /** A comment glued between two atoms of a local part, see noMailbox in _handleAddress */
+    ambiguous: boolean;
+    /** Unquoted text holding an '@' follows an angle-addr, see _handleAddress */
+    atAfterAddress: boolean;
+    /** A quoted run holding an '@' runs on into an atom without one, see collectAddressParts */
+    quotedAtGlued: boolean;
+    /** Unquoted text outside the angle-addr is joined across a break, see TOKEN_BROKEN */
+    textBroken: boolean;
+    /** A text run holds a second '@' outside quoted strings and domain literals, see _handleAddress */
+    textSecondAt: boolean;
+    /** A control character was left out of the display text, or of an angle-addr, see _handleAddress */
+    textControl: boolean;
+    addressControl: boolean;
 }
 
 /**
- * The looser reading applied once the strict one finds nothing, which tolerates the
- * further '@' that a domain should not have but malformed headers carry anyway
+ * The run of an address the token walk is collecting into at a given point
  */
-const LOOSE_ADDR_SPEC = /^[^@\s]+@\S+$/;
-
-/**
- * An addr-spec sitting inside free text, together with the whitespace around it. Sticky
- * on purpose: it is only run at the offset looseAddressStart picks, see there.
- */
-const LOOSE_TEXT_ADDR = /\s*\b[^@\s]+@[^\s]+\b\s*/y;
+type AddressPartsState = 'text' | 'address' | 'comment';
 
 /**
  * A domain literal that ends an address. dtext includes '@' (RFC 5322 3.4.1), so the '@'
@@ -204,6 +203,11 @@ function domainAt(address: string): number {
  * same holds for the other specials: a ',' or a ';' that loses its quotes reads as a
  * recipient separator once the consumer puts the address back into a header.
  *
+ * This module has no dependencies so that it can ship on its own, which is why the two
+ * grammar tests below are spelled out here instead of shared with src/mime-node. Keeping
+ * only what is ambiguous quoted is deliberate, mime-node applies the stricter RFC 5321
+ * dot-atom rule on top of this when it emits an address.
+ *
  * @param address Address with an unquoted local part
  * @return Address with the local part as a quoted-string
  */
@@ -225,8 +229,117 @@ function quoteLocalPart(address: string): string {
 }
 
 /**
+ * Counts the '@' of an unquoted value that an addr-spec could split at, per stretch without
+ * whitespace, leaving out those inside a domain literal, which dtext allows ('a@[x@evil.com]').
+ * Whitespace parts the stretches: two mailboxes with whitespace between them are read in
+ * _handleAddress, the same one written twice included.
+ *
+ * @param value Unquoted text
+ * @param ats How many such '@' the stretch the value continues already holds
+ * @param afterAt Whether that stretch ends in an '@', so that a '[' the value opens with starts a literal
+ * @return The count for the stretch the value ends in, or -1 once any stretch holds a second one
+ */
+function countAddrSpecAts(value: string, ats: number, afterAt: boolean): number {
+    let literal = false;
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (literal) {
+            literal = code !== 0x5d;
+        } else if (code === 0x5b && afterAt) {
+            literal = true;
+        } else if (code === 0x40) {
+            if (++ats > 1) {
+                return -1;
+            }
+            afterAt = true;
+        } else if (isSpaceCode(code)) {
+            ats = 0;
+        } else {
+            afterAt = false;
+        }
+    }
+    return ats;
+}
+
+/**
+ * Whether the local part of an address holds an '@' outside a quoted string.
+ *
+ * An unquoted '@' is no part of a local part, so 'a@b.com@c.com', or 'a@b.com\@c.com' with
+ * a backslash that escapes nothing outside quotes, names no single mailbox. It used to be
+ * split at the last '@' and delivered to c.com, while a reader taking the first '@' approves
+ * b.com and Python's email package reads a@b.com or nothing (GHSA-x4pp-6hmm-9gm8).
+ *
+ * @param address Address as written, quotes included
+ * @return true when the local part holds an unquoted '@'
+ */
+function localHoldsAt(address: string): boolean {
+    const at = domainAt(address);
+    let quoted = false;
+    for (let i = 0; i < at; i++) {
+        const chr = address.charAt(i);
+        if (quoted && chr === '\\') {
+            i++;
+        } else if (chr === '"') {
+            quoted = !quoted;
+        } else if (chr === '@' && !quoted) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Reached for every parsed address, so it is built once rather than per call.
+ */
+const HAS_WHITESPACE = /\s/;
+
+/**
+ * An addr-spec that carries its whitespace legally, inside a quoted local part. The
+ * optional tail is the malformed shape: a real mailbox with wreckage trailing it.
+ */
+const QUOTED_LOCAL_ADDR = /^("(?:[^"\\]|\\[\s\S])*"@\S+)(?:\s+([\s\S]+))?$/;
+
+/**
+ * One run holding a single '@' and no whitespace, the shape an addr-spec has to have.
+ */
+const ADDR_SPEC = /^[^@\s]+@[^@\s]+$/;
+
+/**
+ * The same with a domain literal for the domain, which may hold an '@' of its own.
+ */
+const LITERAL_ADDR_SPEC = /^[^@\s]+@\[[^[\]\\\s]*\]$/;
+
+/**
+ * The '@' and domain that follow a quoted local part in the same run.
+ */
+const QUOTED_LOCAL_DOMAIN = /^@(?:[^@\s"]+|\[[^[\]\\\s]*\])$/;
+
+/**
+ * Whether a whitespace free run reads as an addr-spec under the strict grammar
+ *
+ * @param value Run to check
+ * @return true when it does
+ */
+function isAddrSpec(value: string): boolean {
+    return ADDR_SPEC.test(value) || LITERAL_ADDR_SPEC.test(value);
+}
+
+/**
+ * The looser reading applied once the strict one finds nothing, which tolerates the
+ * further '@' that a domain should not have but malformed headers carry anyway.
+ */
+const LOOSE_ADDR_SPEC = /^[^@\s]+@\S+$/;
+
+/**
+ * An addr-spec sitting inside free text, together with the whitespace around it. Sticky
+ * on purpose: it is run at the one offset looseAddressStart picks rather than being let
+ * loose to search, see there.
+ */
+const LOOSE_TEXT_ADDR = /\s*\b[^@\s]+@[^\s]+\b\s*/y;
+
+/**
  * The characters JS `\s` matches, which the scan below has to agree with to land on the
- * same match LOOSE_TEXT_ADDR would.
+ * same match the pattern would.
  */
 function isSpaceCode(code: number): boolean {
     return (
@@ -271,7 +384,38 @@ function isFoldingGap(str: string, from: number, to: number): boolean {
             return false;
         }
     }
-    return true;
+    return !hasHardBreak(str, from, to);
+}
+
+/**
+ * Checks a stretch of the field for a character that ends a header line or that a reader
+ * keeps where the values here leave it out: a C0 control other than HTAB, or a line break
+ * that no SP or HTAB follows. A line break is folding whitespace only as part of a fold
+ * (RFC 5322 3.2.2), a bare one ends the field for a reader of the header, so joining a domain
+ * across it, 'victim@example.com<CR><LF>.attacker.net', names a domain that reader never sees
+ * (GHSA-x4pp-6hmm-9gm8). A control character is left out of the value, which glued the labels
+ * on either side of it together the same way.
+ *
+ * @param str The field
+ * @param from Offset of the first character
+ * @param to Offset just past the last one
+ * @return true if the stretch holds such a character
+ */
+function hasHardBreak(str: string, from: number, to: number): boolean {
+    for (let i = from; i < to; i++) {
+        const code = str.charCodeAt(i);
+        if (code === 0x0d || code === 0x0a) {
+            // a fold is one line break, CRLF or either of the two alone, and the SP or HTAB after it
+            const next = code === 0x0d && str.charCodeAt(i + 1) === 0x0a ? i + 2 : i + 1;
+            if (next >= to || (str.charCodeAt(next) !== 0x20 && str.charCodeAt(next) !== 0x09)) {
+                return true;
+            }
+            i = next;
+        } else if (code < 0x20 && code !== 0x09) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -288,7 +432,8 @@ function isDroppedCode(code: number): boolean {
 /**
  * The characters JS `\w` matches without the unicode flag, the set the `\b` in
  * LOOSE_TEXT_ADDR is read against. charCodeAt off either end of the string gives NaN,
- * which compares false throughout, so out of range reads as a non-word character.
+ * which compares false throughout, so out of range reads as the non-word the pattern
+ * treats them as.
  */
 function isWordCode(code: number): boolean {
     return (
@@ -308,8 +453,18 @@ function isBoundary(text: string, at: number): boolean {
 
 /**
  * Offset of the first '@' in `text` between `from` and `to`, or -1 when the range holds none.
- * Bounded rather than indexOf, which would scan on to the end of the header once for every
- * whitespace delimited run and make the walk below quadratic.
+ *
+ * indexOf would scan on to the end of the value, and the value here is a whole header. The
+ * walk below steps one whitespace delimited run at a time and only ever uses a '@' that sits
+ * inside the run it is on, so an unbounded probe rescans everything behind that run once per
+ * run and grows with the square of the header: 400KB of free text carrying no '@' took a
+ * quarter of a second. GHSA-v53p-9fqp-m79j took the pattern search out of this walk and left
+ * the probe unbounded behind it.
+ *
+ * @param text Text to look in
+ * @param from Offset to start at
+ * @param to Offset to stop before
+ * @return Offset of the '@', or -1
  */
 function indexOfAt(text: string, from: number, to: number): number {
     for (let i = from; i < to; i++) {
@@ -322,7 +477,7 @@ function indexOfAt(text: string, from: number, to: number): number {
 }
 
 /**
- * A quoted-string a value opens with
+ * A quoted-string a value opens with.
  */
 const LEADING_QUOTED_STRING = /^"(?:[^"\\]|\\[\s\S])*"/;
 
@@ -330,7 +485,7 @@ const LEADING_QUOTED_STRING = /^"(?:[^"\\]|\\[\s\S])*"/;
  * Drops the whitespace on either side of the '@' at an offset.
  *
  * obs-local-part and obs-domain allow CFWS around the '@' (RFC 5322 4.4), so 'user @ good.com'
- * names user@good.com. Kept, the whitespace became part of the address as '"user "@ good.com'.
+ * names user@good.com. Kept, the whitespace went into the envelope as '"user "@ good.com'.
  * The scan is by index, a pattern such as /\s+@/ backtracks over a long whitespace run that
  * no '@' follows.
  *
@@ -356,7 +511,8 @@ function joinAtSpacing(value: string, at: number): string {
     }
 
     const joined = start === at && end === at + 1 ? value : value.slice(0, start) + '@' + value.slice(end);
-    return joinDomainDotSpacing(joined, start);
+    // the domain first: it only changes what follows the '@', so the offset still holds
+    return joinLocalDotSpacing(joinDomainDotSpacing(joined, start), start);
 }
 
 // The ASCII atext characters: printable, and none of the RFC 5322 specials
@@ -377,13 +533,31 @@ function isAtextCode(code: number): boolean {
 }
 
 /**
+ * A stretch of a value without its folding whitespace
+ *
+ * @param value The value
+ * @param from Offset of the first character
+ * @param to Offset just past the last one
+ * @return The stretch with every SP, HTAB and line break left out
+ */
+function dropFoldingSpace(value: string, from: number, to: number): string {
+    let result = '';
+    for (let k = from; k < to; k++) {
+        if (!isFoldingSpaceCode(value.charCodeAt(k))) {
+            result += value.charAt(k);
+        }
+    }
+    return result;
+}
+
+/**
  * Drops the whitespace around the dots of the domain behind the '@' at an offset.
  *
  * obs-domain is atoms with CFWS around the dots (RFC 5322 4.4), so 'user@victim.example
  * .allowed.example' names user@victim.example.allowed.example. Read as two runs, the domain
- * ended at the whitespace and the mailbox was shown as victim.example, a different domain
- * than the one an RFC 5322 parser, and a DMARC verifier built on one, reads. A comment
- * around a dot reaches here as whitespace.
+ * ended at the whitespace and the envelope went to victim.example, a different domain than
+ * the one an RFC 5322 parser, and an application validating the address with one, reads
+ * (GHSA-3q53-mvfw-q9v8). A comment around a dot reaches here as whitespace.
  *
  * Only SP, HTAB and a fold count as the whitespace, see isFoldingSpaceCode.
  *
@@ -435,14 +609,64 @@ function joinDomainDotSpacing(value: string, at: number): string {
     }
 
     // every whitespace character the walk covered sits beside a dot
-    let domain = '';
-    for (let k = at + 1; k < pos; k++) {
-        if (!isFoldingSpaceCode(value.charCodeAt(k))) {
-            domain += value.charAt(k);
+    return value.slice(0, at + 1) + dropFoldingSpace(value, at + 1, pos) + value.slice(pos);
+}
+
+/**
+ * Drops the whitespace around the dots of the local part in front of the '@' at an offset.
+ *
+ * obs-local-part is words with CFWS around the dots (RFC 5322 4.4), so 'victim . attacker@corp.example'
+ * names victim.attacker@corp.example, as Python's email.utils and the email-addresses package
+ * read it. Left as it was, the atoms in front of the last dot went into the display name and
+ * the envelope went to attacker@corp.example, another mailbox of the same domain than the one
+ * an application validating with such a parser approved (GHSA-7j7x-qp4q-rwj3). The mirror of
+ * joinDomainDotSpacing, with the same rules: only SP, HTAB and a fold count as the whitespace,
+ * only a dot with an atom on both sides joins, and a comment beside a dot reaches here as
+ * whitespace. Everything in front of where the local part starts is kept as it is.
+ *
+ * @param value Value holding the '@'
+ * @param at Offset of the '@'
+ * @return The value with the whitespace around the dots of that local part removed
+ */
+function joinLocalDotSpacing(value: string, at: number): string {
+    // '"' is no atext, so a quoted local part ends the walk before it starts
+    let pos = at;
+    let spaced = false;
+
+    for (;;) {
+        const labelEnd = pos;
+        while (pos > 0 && isAtextCode(value.charCodeAt(pos - 1))) {
+            pos--;
         }
+        if (pos === labelEnd) {
+            break;
+        }
+
+        // the dot in front of the label, with the whitespace on either side of it, and the label in front of that
+        let prev = pos;
+        while (prev > 0 && isFoldingSpaceCode(value.charCodeAt(prev - 1))) {
+            prev--;
+        }
+        if (prev === 0 || value.charCodeAt(prev - 1) !== 0x2e) {
+            break;
+        }
+        prev--;
+        while (prev > 0 && isFoldingSpaceCode(value.charCodeAt(prev - 1))) {
+            prev--;
+        }
+        if (prev === 0 || !isAtextCode(value.charCodeAt(prev - 1))) {
+            break;
+        }
+        spaced = spaced || prev !== pos - 1;
+        pos = prev;
     }
 
-    return value.slice(0, at + 1) + domain + value.slice(pos);
+    if (!spaced) {
+        return value;
+    }
+
+    // every whitespace character the walk covered sits beside a dot
+    return value.slice(0, pos) + dropFoldingSpace(value, pos, at) + value.slice(at);
 }
 
 /**
@@ -478,13 +702,13 @@ function collapseAtSpacing(value: string): string {
  * Finds the offset LOOSE_TEXT_ADDR matches at, or -1 when it does not match at all.
  *
  * Letting the pattern search for itself is quadratic: '[^@\s]+' is retried from every
- * offset and rescans the run to the next '@' each time, so a single header well inside
- * the default size limit could hold a core busy for minutes. The search is also
- * unnecessary. '[^@\s]+' crosses neither whitespace nor a '@', so a match can only begin
- * at the head of a whitespace delimited run or just past a '@' inside one, and '[^\s]+\b'
- * gives characters back until it lands on a boundary, so the only end it can take in that
- * run is the last boundary in it. Both are found in one pass, and the pattern is then run
- * at that single offset.
+ * offset and rescans the run to the next '@' each time, so 140KB of header holding no
+ * usable '@' blocks the event loop for about ten seconds (GHSA-v53p-9fqp-m79j). The search is also unnecessary.
+ * '[^@\s]+' crosses neither whitespace nor a '@', so a match can only begin at the head of
+ * a whitespace delimited run or just past a '@' inside one, and '[^\s]+\b' gives characters
+ * back until it lands on a boundary, so the only end it can take in that run is the last
+ * boundary in it. Both are found in one pass, and the pattern is then run at that single
+ * offset.
  *
  * @param text Free text to look in
  * @return Offset to match at, or -1
@@ -554,34 +778,42 @@ function looseAddressStart(text: string): number {
  * A malformed header can put more than a mailbox between the angle brackets, most often
  * because the generator wrote the recipient twice: '<user@example.com user@example.com>'
  * or '<example.com user@example.com>'. Whitespace is not addr-spec, so the whole run can
- * never be a mailbox, and passing it on as the address loses the recipient that is
- * sitting right there in the header.
+ * never be a mailbox anyone could deliver to, and passing it on as the address loses the
+ * recipient that is sitting right there in the header.
  *
  * The run that still reads as an addr-spec is kept and whatever is left over becomes
- * display text. Candidates are read strictly first and then under the looser grammar,
- * the same two tiers the unquoted text fallback applies, so that '<a@b@c.com junk>' and a
- * bare 'a@b@c.com junk' agree on the recipient.
+ * display text rather than being dropped. Candidates are read strictly first and then
+ * under the looser grammar, the same two tiers the unquoted-text branch below applies to
+ * the same problem, so that '<a@b@c.com junk>' and a bare 'a@b@c.com junk' agree on the
+ * recipient. When several runs qualify the first wins, which is what that branch's looser
+ * tier does within a token.
  *
  * A quoted local part is left alone: RFC 5321 allows whitespace inside it, so
  * '<"user name"@example.com>' is well formed and means exactly what it says.
  *
- * @param address Collected address
- * @param text Collected display text
- * @return The address and the display text, with any leftovers moved to the text
+ * What is left over must not hold an '@' of its own, other than the same mailbox written
+ * again: '<user@evil.com @company.com>' would otherwise go to evil.com while a validator
+ * reading the last '@' sees company.com (GHSA-2rr7-3r8j-j22f). The caller reads such an entry
+ * as naming no mailbox.
+ *
+ * @param data Collected address parts, mutated in place
+ * @return true if the leftovers hold an '@' that is not the recovered mailbox again
  */
-function recoverAddrSpec(address: string, text: string): { address: string; text: string } {
-    address = collapseAtSpacing(address);
-    if (!HAS_WHITESPACE.test(address)) {
-        return { address, text };
+function recoverAddrSpec(data: { address: string; text: string }): boolean {
+    data.address = collapseAtSpacing(data.address);
+    if (!HAS_WHITESPACE.test(data.address)) {
+        return false;
     }
 
+    let address: string;
+    let splitAtDot = false;
     let rest: string[];
 
-    const quoted = address.match(QUOTED_LOCAL_ADDR);
+    const quoted = data.address.match(QUOTED_LOCAL_ADDR);
     if (quoted) {
         if (!quoted[2]) {
             // the whitespace sits inside the quoted local part, this is a well formed mailbox
-            return { address, text };
+            return false;
         }
 
         // a real mailbox with wreckage trailing it, so peel the addr-spec off whole rather
@@ -589,16 +821,16 @@ function recoverAddrSpec(address: string, text: string): { address: string; text
         address = quoted[1];
         rest = [quoted[2]];
     } else {
-        if (address.indexOf('"') >= 0) {
-            // Splitting on whitespace loses track of where a quoted string starts and ends,
-            // and addresses are never taken out of quoted strings: the run picked out of
-            // '<junk "user@evil.com b"@good.com>' would be an address from the domain the
-            // quotes were hiding. Every well formed shape was handled above, so the original
-            // is the honest answer
-            return { address, text };
+        if (data.address.indexOf('"') >= 0) {
+            // Splitting on whitespace loses track of where the quoted string starts and ends,
+            // and this module does not take addresses out of quoted strings: the run picked out
+            // of '<junk "user@evil.com b"@good.com>' would be an address from the domain the
+            // quotes were hiding. Every well formed shape was already handled above, so what is
+            // left is wreckage either way and the original is the honest answer
+            return false;
         }
 
-        const parts = address.split(/\s+/);
+        const parts = data.address.split(/\s+/);
 
         let addrIndex = parts.findIndex(isAddrSpec);
         if (addrIndex < 0) {
@@ -607,17 +839,69 @@ function recoverAddrSpec(address: string, text: string): { address: string; text
 
         if (addrIndex < 0) {
             // nothing in there reads as an address, there is no better answer than the original
-            return { address, text };
+            return false;
         }
+
+        // ASCII whitespace beside a dot was joined by collapseAtSpacing, so a dot left at
+        // the edge of the address or of a piece beside it was set off by U+00A0 or the like,
+        // which Python's email package joins across without a defect while the split here
+        // cut the domain or the local part short: '<ceo@evil.example<U+00A0>.company.com>'
+        // went to evil.example (GHSA-mj7g-3mmm-m3wc in postal-mime, which shares this parser)
+        splitAtDot = dotAtEdge(
+            parts[addrIndex],
+            parts.slice(0, addrIndex).join(' '),
+            parts.slice(addrIndex + 1).join(' ')
+        );
 
         address = parts.splice(addrIndex, 1)[0];
         rest = parts;
     }
 
-    return {
-        address,
-        text: [text, ...rest].filter(part => part).join(' ')
-    };
+    data.address = address;
+    data.text = [data.text]
+        .concat(rest)
+        .filter(part => part)
+        .join(' ');
+
+    return splitAtDot || rest.some(part => part !== address && part.indexOf('@') >= 0);
+}
+
+/**
+ * Whether two stretches of text, the whitespace between them aside, would join into one
+ * dot-atom: a dot at the edge of one of them with an atom on its other side, and an atom at
+ * the edge of the other
+ *
+ * @param left The stretch in front, '' if none
+ * @param right The stretch behind, '' if none
+ * @return true if a reader joining across the whitespace reads one local part or domain
+ */
+function dotJoins(left: string, right: string): boolean {
+    left = left.trimEnd();
+    right = right.trimStart();
+    if (!left || !right) {
+        return false;
+    }
+    const leftEnd = left.charCodeAt(left.length - 1);
+    const rightStart = right.charCodeAt(0);
+    if (leftEnd === 0x2e) {
+        const beyond = left.slice(0, -1).trimEnd();
+        return beyond !== '' && isAtextCode(beyond.charCodeAt(beyond.length - 1)) && isAtextCode(rightStart);
+    }
+    const beyond = right.slice(1).trimStart();
+    return rightStart === 0x2e && beyond !== '' && isAtextCode(beyond.charCodeAt(0)) && isAtextCode(leftEnd);
+}
+
+/**
+ * Whether a dot sits where an address was cut off from the text beside it, so that a reader
+ * joining across the whitespace there reads a longer local part or domain
+ *
+ * @param address The address
+ * @param before Text right in front of it, '' if none
+ * @param after Text right behind it, '' if none
+ * @return true if either side joins the address, see dotJoins
+ */
+function dotAtEdge(address: string, before: string, after: string): boolean {
+    return dotJoins(before, address) || dotJoins(address, after);
 }
 
 /**
@@ -625,12 +909,12 @@ function recoverAddrSpec(address: string, text: string): { address: string; text
  *
  * The tokenizer tracks a single open operator, so once '<' is open a '(' is plain text and
  * a comment inside the brackets reached the address verbatim: 'Name <user@example.com(x)evil.com>'
- * put 'user@example.com(x)evil.com' into the address, a value that is no mailbox and that a
- * consumer stripping the comment reads as 'user@example.comevil.com'. A comment is folding
- * whitespace, so it is read as a space that splits two atoms and as nothing next to an '@',
- * the same rule the token walk applies outside the brackets. Quoted strings and domain
- * literals are copied through untouched, a '(' in there is not a comment. An unexpected '<'
- * outside them drops everything in front of it, comments included.
+ * put 'user@example.com(x)evil.com' into the envelope, a value that is no mailbox and that a
+ * receiver stripping the comment reads as 'user@example.comevil.com' (GHSA-g73g-hqqh-jr95).
+ * A comment is folding whitespace, so it is read as a space that splits two atoms and as
+ * nothing next to an '@', the same rule the token walk applies outside the brackets. Quoted
+ * strings and domain literals are copied through untouched, a '(' in there is not a comment.
+ * An unexpected '<' outside them drops everything in front of it, comments included.
  *
  * RFC 822 also let an angle-addr name the relays to go through in front of the mailbox,
  * '<@relay1,@relay2:user@example.com>', which RFC 5322 still parses as obs-route. The route
@@ -643,8 +927,16 @@ function recoverAddrSpec(address: string, text: string): { address: string; text
  * @param address Contents of the angle brackets
  * @return The address with the comments removed, and the text of the comments
  */
-function stripAddressComments(address: string): { address: string; comments: string[] } {
+function stripAddressComments(address: string): { address: string; comments: string[]; ambiguous: boolean } {
     const comments: string[] = [];
+    // A comment glued to an atom of the local part on both sides, with no dot beside it, splits
+    // the local part into two words: 'user(x)name@example.com' (GHSA-7j7x-qp4q-rwj3, see
+    // AddressParts.ambiguous)
+    let atSeen = false;
+    let openedGlued = false;
+    let closedGlued = false;
+    let gluedSplit = false;
+    let ambiguous = false;
     let result = '';
     let comment = '';
     let depth = 0;
@@ -676,10 +968,18 @@ function stripAddressComments(address: string): { address: string; comments: str
                 comments.push(comment.trim());
                 comment = '';
                 pendingSpace = lastChar !== '@';
+                closedGlued = openedGlued;
             } else {
                 comment += chr;
             }
             continue;
+        }
+
+        if (closedGlued && chr !== '(') {
+            closedGlued = false;
+            if (!closer && !atSeen && isAtextCode(address.charCodeAt(i))) {
+                gluedSplit = true;
+            }
         }
 
         if (pendingSpace && chr !== '(') {
@@ -708,7 +1008,14 @@ function stripAddressComments(address: string): { address: string; comments: str
             closer = ']';
         } else if (chr === '(') {
             depth = 1;
+            // a comment right behind another one, '(x)(y)', is glued if that one was
+            openedGlued = pendingSpace
+                ? closedGlued
+                : !atSeen && lastChar !== '' && isAtextCode(lastChar.charCodeAt(0));
             continue;
+        } else if (chr === '@') {
+            atSeen = true;
+            ambiguous = ambiguous || gluedSplit;
         } else if (chr === '<') {
             // Apple Mail drops everything between an unexpected '<' and the address after it.
             // Read here rather than off the raw brackets so that a '<' inside a quoted string,
@@ -720,6 +1027,9 @@ function stripAddressComments(address: string): { address: string; comments: str
             firstChar = '';
             quoteSeen = false;
             routeEnd = -1;
+            atSeen = false;
+            gluedSplit = false;
+            ambiguous = false;
             continue;
         }
 
@@ -739,20 +1049,8 @@ function stripAddressComments(address: string): { address: string; comments: str
         comments.push(comment.trim());
     }
 
-    return { address: result.trim(), comments: comments.filter(text => text) };
+    return { address: result.trim(), comments: comments.filter(text => text), ambiguous };
 }
-
-/**
- * The runs of one address, by kind. textWasQuoted, quotedLocalAt and textControl run
- * alongside text and addressControl alongside address: whether a control character was
- * left out of the run, which then names no mailbox, see _handleAddress.
- */
-type AddressParts = Record<AddressState, string[]> & {
-    textWasQuoted: boolean[];
-    quotedLocalAt: number[];
-    addressControl: boolean[];
-    textControl: boolean[];
-};
 
 /**
  * Walks the tokens of one entry of an address list and sorts them into the runs of display
@@ -767,22 +1065,27 @@ function collectAddressParts(
     tokens: TokenList,
     from: number,
     to: number
-): {
-    data: AddressParts;
-    textFromComment: boolean;
-} {
-    let state: AddressState = 'text';
-    let data: AddressParts = {
+): { data: AddressParts; textFromComment: boolean } {
+    let state: AddressPartsState = 'text';
+    const data: AddressParts = {
         address: [],
         comment: [],
         text: [],
-        addressControl: [],
-        textControl: [],
-        textWasQuoted: [], // Track which text tokens came from inside quotes
-        // For a text run that is a quoted local part followed by the unquoted '@' and domain
-        // of an addr-spec, '"user"@example.com', the length of the local part, -1 otherwise
-        quotedLocalAt: []
+        textWasQuoted: [],
+        textEndsDot: [],
+        quotedLocalAt: [],
+        ambiguous: false,
+        atAfterAddress: false,
+        quotedAtGlued: false,
+        textBroken: false,
+        textSecondAt: false,
+        textControl: false,
+        addressControl: false
     };
+    let insideQuotes = false;
+    // whether the comment that is open, or that ended last, follows an atom of the last text
+    // run with nothing in between
+    let commentGlued = false;
     // whether the last text run holds nothing but quoted text so far, which is what a quoted
     // local part is until the '@' after it joins the run
     let lastTextPureQuoted = false;
@@ -790,21 +1093,29 @@ function collectAddressParts(
     // whether nothing but comments has come since it, see the join below
     let lastTextHasAt = false;
     let lastTextOpen = false;
+    // how many '@' the stretch the last text run ends in holds, see countAddrSpecAts
+    let lastTextAts = 0;
+    // whether the angle-addr that is open, or that closed last, held any address text; a
+    // comment inside it is no address, see the empty pairs below
+    let angleHeldAddress = true;
     // Where the last text run, or the last comment since it, ended in the field, and whether
     // everything between it and the comments since was folding whitespace. The tokens are
     // trimmed of any whitespace, so this is read off the field itself.
     let gapFrom = 0;
     let gapsFolding = true;
-    let i: number;
-    let insideQuotes = false; // Track if we're currently inside a quoted string
+    // Where the last text run ended in the field. A join across comments covers everything from
+    // there, the contents of the comments included, so a bare line break or a control character
+    // anywhere in it ends the address for a reader of the header (GHSA-x4pp-6hmm-9gm8)
+    let textEnd = 0;
     // Last character of the run each state is currently accumulating. Reading it back off
     // the accumulator with slice(-1) makes the engine flatten the whole growing string on
-    // every token, which is quadratic over an address built from many comment-joined atoms.
-    // A run only ever grows by the token appended below, so the character is carried along.
-    const lastChars: Record<AddressState, string> = { address: '', comment: '', text: '' };
+    // every token, which is quadratic over an address built from many comment-joined atoms
+    // (GHSA-prgh-xp8r-p3m5). A run only ever grows by the token appended below, so the
+    // character is carried along instead of re-read.
+    const lastChars: Record<AddressPartsState, string> = { address: '', comment: '', text: '' };
 
     // Filter out <addresses>, (comments) and regular text
-    for (i = from; i < to; i++) {
+    for (let i = from; i < to; i++) {
         const value = tokens.value(i);
         // the operator in front of this token, if there is one, and whether it runs on into it
         const prevOperator = i > from ? tokens.operatorAt(i - 1) : '';
@@ -815,14 +1126,23 @@ function collectAddressParts(
                     state = 'address';
                     insideQuotes = false;
                     lastTextOpen = false;
+                    angleHeldAddress = false;
                     break;
                 case '(':
+                    // Only operators carry the no-break flag, so the field tells what is in front.
+                    // A comment right behind another one, '(x)(y)', is glued if that one was
+                    if (!(prevOperator === ')' && prevNoBreak)) {
+                        commentGlued =
+                            state === 'text' &&
+                            lastTextOpen &&
+                            isAtextCode(lastChars.text.charCodeAt(0)) &&
+                            isAtextCode(tokens.str.charCodeAt(tokens.contentStart(i) - 1));
+                    }
                     state = 'comment';
                     insideQuotes = false;
                     gapsFolding = gapsFolding && isFoldingGap(tokens.str, gapFrom, tokens.contentStart(i));
                     break;
                 case '"':
-                    // Track quote state for text tokens
                     insideQuotes = !insideQuotes;
                     state = 'text';
                     lastTextOpen = false;
@@ -839,42 +1159,149 @@ function collectAddressParts(
             }
         } else {
             // An empty quoted string is dropped by the tokenizer, leaving no text token of its
-            // own to record the quoting on, so the pair of quote operators right in front of
-            // this token is all that is left of it and the run it opens carries the quoting
-            // instead. Without this '""@example.com' reads as the bare '@example.com'. It only
-            // ever opens a run: a run already holding unquoted text is not a quoted string
-            const opensAfterEmptyQuotedString =
-                prevOperator === '"' && prevNoBreak && i > from + 1 && tokens.operatorAt(i - 2) === '"';
+            // own for textWasQuoted to be recorded on, so the pair of quote operators right in
+            // front of this token is all that is left of it and the run it opens carries the
+            // quoting instead. Without this '""@example.com' reads as the bare '@example.com',
+            // the quotes never go back on, and the value is no longer an addr-spec a trailing
+            // comment can be peeled off of. It only ever opens a run: a run that already holds
+            // material collected outside the quotes is not a quoted string, whatever follows it
+            const emptyPairOpener = prevNoBreak && i > from + 1 ? tokens.operatorAt(i - 2) : '';
+            const opensAfterEmptyQuotedString = prevOperator === '"' && emptyPairOpener === '"';
+            // The same empty quoted string, or an angle-addr with no address in it (empty or only
+            // a comment), behind a run that already
+            // holds the '@' of a domain leaves nothing between the domain and the atom after it,
+            // so the join below would glue them: 'victim@example.com"".attacker.net' would go to
+            // example.com.attacker.net, while RFC-lenient readers stop the domain at the quote
+            // and strict ones reject the entry. Readers disagree on the domain, so the entry
+            // names no mailbox (GHSA-wwx8-gmvg-m95h)
+            const afterEmptyAngleAddr = prevOperator === '>' && prevNoBreak && !angleHeldAddress;
+            if (
+                state === 'text' &&
+                !insideQuotes &&
+                lastTextHasAt &&
+                (opensAfterEmptyQuotedString || afterEmptyAngleAddr)
+            ) {
+                data.ambiguous = true;
+            }
 
             // A comment is folding whitespace. It may sit inside an addr-spec, on either side
             // of the '@', but it cannot join two atoms into one: gluing across it would read
             // 'user@example.com(x)evil.com' as the single domain 'example.comevil.com' and
-            // name a domain the sender never wrote.
+            // deliver to a domain the sender never named.
             // A comment beside a dot of a domain is CFWS inside obs-domain, with or without
             // folding whitespace around it, so 'user@victim.example(x).allowed.example' names
-            // one domain. Any other whitespace in between keeps them apart.
+            // one domain (GHSA-3q53-mvfw-q9v8). Any other whitespace in between keeps them apart.
             // A ')' always leaves the walk in unquoted text, so neither needs checking here.
             // Neither join across a comment takes in a second '@' once the run holds one: the
             // address would then split at the last '@', and 'user@company(x).com@attacker.net',
             // which an RFC 5322 parser reads as user@company.com, would go to attacker.net.
-            const secondAt: boolean = lastTextHasAt && prevOperator === ')' && value.indexOf('@') >= 0;
-            const joinsDomain: boolean =
+            // the tokenizer keeps a comment inside the brackets in the address run, where it is
+            // stripped later, so brackets holding only one are as empty as '<>'
+            if (state === 'address' && !angleHeldAddress) {
+                angleHeldAddress = stripAddressComments(value).address !== '';
+            }
+            // Only a run outside quoted strings and comments is flagged, so the state is text or address
+            if (tokens.broken(i)) {
+                if (state === 'address') {
+                    data.ambiguous = true;
+                } else {
+                    data.textBroken = true;
+                }
+            }
+            if (tokens.hasControl(i) && state !== 'comment') {
+                data[state === 'text' ? 'textControl' : 'addressControl'] = true;
+            }
+            const parts = data[state];
+            const valueAt = value.indexOf('@');
+            const secondAt: boolean = lastTextHasAt && prevOperator === ')' && valueAt >= 0;
+            // whether everything between the last text run and this one, comments aside, is
+            // folding whitespace, so that a dot beside them is CFWS
+            const foldingGaps: boolean = gapsFolding && isFoldingGap(tokens.str, gapFrom, tokens.contentStart(i));
+            const domainDot: boolean =
                 !secondAt &&
                 lastTextOpen &&
                 lastTextHasAt &&
                 prevOperator === ')' &&
-                (lastChars.text === '.' || value.charAt(0) === '.') &&
-                gapsFolding &&
-                isFoldingGap(tokens.str, gapFrom, tokens.contentStart(i));
+                (lastChars.text === '.' || value.charAt(0) === '.');
+            // The same for a dot of the local part (obs-local-part), as long as the run it
+            // makes is the one the '@' is in: 'user(x).name@example.com' names
+            // user.name@example.com (GHSA-7j7x-qp4q-rwj3), while a display name keeps the
+            // comments between its words
+            const localDot: boolean = lastChars.text === '.' || value.charAt(0) === '.';
+            const localJoin: boolean =
+                state === 'text' &&
+                !insideQuotes &&
+                lastTextOpen &&
+                !lastTextHasAt &&
+                prevOperator === ')' &&
+                localDot &&
+                valueAt >= 0;
+            // A hard break between the two runs, in a gap or inside a comment, ends the address
+            // for a reader of the header, so a dot join across it is not made and the entry
+            // names no mailbox: left unjoined, 'a@evil.com(<LF>).company.com' would go to
+            // evil.com with '.company.com' as the name, while a validator reading the end of
+            // the string sees company.com
+            const crossesBreak: boolean =
+                (domainDot || localJoin) && hasHardBreak(tokens.str, textEnd, tokens.contentStart(i));
+            if (crossesBreak) {
+                data.textBroken = true;
+            }
+            const joinsDomain: boolean = domainDot && foldingGaps && !crossesBreak;
+            const joinsLocal: boolean = localJoin && foldingGaps && !crossesBreak;
+            // A comment glued to an atom on both sides, with no dot beside it, splits a local
+            // part into two words, which is no local part at all: RFC-lenient readers glue the
+            // two back together and the walk here kept only the second, so either answer
+            // misnames the mailbox for one of them, and the entry is read as naming none
+            if (
+                state === 'text' &&
+                !insideQuotes &&
+                commentGlued &&
+                lastTextOpen &&
+                !lastTextHasAt &&
+                prevOperator === ')' &&
+                prevNoBreak &&
+                !localDot &&
+                valueAt > 0 &&
+                isAtextCode(value.charCodeAt(0))
+            ) {
+                data.ambiguous = true;
+            }
             const joins: boolean =
                 joinsDomain ||
+                joinsLocal ||
                 (!secondAt &&
                     prevNoBreak &&
-                    data[state].length > 0 &&
+                    parts.length > 0 &&
                     (prevOperator !== ')' || lastChars[state] === '@' || value.charAt(0) === '@'));
 
+            // A quoted string is a local part, so an '@' inside it splits nothing off. Glued to
+            // an atom after it with no '@' of its own, '"victim@example.com".attacker.net', the
+            // quotes come off and the address reads as victim@example.com.attacker.net, while
+            // RFC-lenient readers stop at the quote and strict ones find no domain at all.
+            // Readers disagree on the domain, so an entry that takes its mailbox from the text
+            // names none. A quoted name in front of an angle-addr is only a name
+            if (
+                joins &&
+                state === 'text' &&
+                !insideQuotes &&
+                lastTextPureQuoted &&
+                valueAt < 0 &&
+                data.text[data.text.length - 1].indexOf('@') >= 0
+            ) {
+                data.quotedAtGlued = true;
+            }
+
+            if (state === 'text' && !insideQuotes) {
+                lastTextAts = countAddrSpecAts(value, joins ? lastTextAts : 0, joins && lastChars.text === '@');
+                if (lastTextAts < 0) {
+                    data.textSecondAt = true;
+                    lastTextAts = 0;
+                }
+            } else if (state === 'text' && !joins) {
+                lastTextAts = 0;
+            }
+
             if (joins) {
-                // join values
                 const last = data[state].length - 1;
                 if (state === 'text' && !insideQuotes) {
                     if (lastTextPureQuoted && value.charAt(0) === '@') {
@@ -883,32 +1310,42 @@ function collectAddressParts(
                     lastTextPureQuoted = false;
                 }
                 data[state][last] += value;
-                if (state === 'text' && insideQuotes) {
-                    data.textWasQuoted[last] = true;
-                }
-                if (tokens.hasControl(i) && state !== 'comment') {
-                    data[state === 'text' ? 'textControl' : 'addressControl'][last] = true;
+                lastChars[state] = value.charAt(value.length - 1);
+                if (state === 'text') {
+                    if (insideQuotes) {
+                        data.textWasQuoted[last] = true;
+                    }
+                    data.textEndsDot[last] = !insideQuotes && lastChars.text === '.';
                 }
             } else {
                 data[state].push(value);
-                if (state !== 'comment') {
-                    data[state === 'text' ? 'textControl' : 'addressControl'].push(tokens.hasControl(i));
-                }
+                lastChars[state] = value.charAt(value.length - 1);
                 if (state === 'text') {
                     data.textWasQuoted.push(insideQuotes || opensAfterEmptyQuotedString);
+                    data.textEndsDot.push(!insideQuotes && lastChars.text === '.');
                     // an empty quoted string leaves no text of its own, so the '@' opens the run
                     data.quotedLocalAt.push(opensAfterEmptyQuotedString && value.charAt(0) === '@' ? 0 : -1);
                     lastTextPureQuoted = insideQuotes;
                 }
             }
-            lastChars[state] = value.charAt(value.length - 1);
             if (state === 'text') {
-                lastTextHasAt = (joins && lastTextHasAt) || (!insideQuotes && value.indexOf('@') >= 0);
+                if (data.address.length && valueAt >= 0) {
+                    data.atAfterAddress = true;
+                }
+                lastTextHasAt = (joins && lastTextHasAt) || (!insideQuotes && valueAt >= 0);
                 lastTextOpen = true;
                 gapFrom = tokens.contentEnd(i);
+                textEnd = gapFrom;
                 gapsFolding = true;
             }
         }
+    }
+
+    // A comment left open runs to the end of the entry, so an '@' in it is the end of the string
+    // a validator reads: 'user@evil.com(@company.com' (GHSA-2rr7-3r8j-j22f). A closed one ends
+    // with its ')', which no such validator takes for a domain
+    if (state === 'comment' && data.comment.length && data.comment[data.comment.length - 1].indexOf('@') >= 0) {
+        data.atAfterAddress = true;
     }
 
     // If there is no text but a comment, replace the two. A comment is never part of a
@@ -917,8 +1354,8 @@ function collectAddressParts(
     let textFromComment = false;
     if (!data.text.length && data.comment.length) {
         data.text = data.comment;
-        data.textControl = data.comment.map(() => false);
         data.comment = [];
+        data.textControl = false;
         textFromComment = true;
     }
 
@@ -926,17 +1363,34 @@ function collectAddressParts(
 }
 
 /**
- * Name of a group, from the tokens in front of its ':'. A comment names it when no text
- * does, as it names a mailbox.
+ * Name of a group, from the tokens in front of its ':'. A comment names it when no text does,
+ * as it names a mailbox.
  *
  * @param tokens Tokens of the whole address list
  * @param from Index of the first token in front of the ':'
  * @param to Index of the ':'
- * @return Decoded name of the group
+ * @return Name of the group
  */
 function groupName(tokens: TokenList, from: number, to: number): string {
     // http://tools.ietf.org/html/rfc2822#appendix-A.1.3
     return decodeWords(collectAddressParts(tokens, from, to).data.text.join(' '));
+}
+
+/**
+ * The text of one entry of an address list as it stands in the field, with its whitespace
+ * collapsed and its control characters left out
+ *
+ * @param tokens Tokens of the whole address list
+ * @param from Index of the first token of the entry
+ * @param to Index just past the last token of the entry
+ * @return The text of the entry
+ */
+function entryText(tokens: TokenList, from: number, to: number): string {
+    // C0 controls other than whitespace are left out, as they are from the token values
+    return tokens.str
+        .slice(tokens.contentStart(from), tokens.contentEnd(to - 1))
+        .replace(/[\x00-\x08\x0e-\x1f]+/g, '')
+        .replace(/\s+/g, ' ');
 }
 
 /**
@@ -945,49 +1399,68 @@ function groupName(tokens: TokenList, from: number, to: number): string {
  * @param tokens Tokens of the whole address list
  * @param from Index of the first token of this address
  * @param to Index just past the last token of this address
- * @return The address object
+ * @return Address object
  */
 function _handleAddress(tokens: TokenList, from: number, to: number): Mailbox {
     const collected = collectAddressParts(tokens, from, to);
     const data = collected.data;
     let textFromComment = collected.textFromComment;
-    let i: number;
 
     // Comments come out of the angle-addr before anything asks whether one was found, so
     // that brackets holding nothing but a comment read the same as empty ones
     const addressComments: string[] = [];
     const addressParts: string[] = [];
-    // whether a control character was left out of the run the mailbox is read from
-    let addressControlled = false;
-    data.address.forEach((part, index) => {
+    // Set when the entry names no mailbox every reader agrees on, which then names none: an
+    // address that went to the one mailbox while a reader of the same text sees another is how
+    // a validator gets talked into approving a recipient it would refuse
+    let noMailbox = data.ambiguous || data.atAfterAddress;
+    for (const part of data.address as string[]) {
         const stripped = stripAddressComments(part);
+        noMailbox = noMailbox || stripped.ambiguous;
+        // A second angle-addr holding an '@' is a second mailbox, which used to become the
+        // display name of the first: '<a@evil.com> <@company.com' went to evil.com while a
+        // validator reading the end of the string or its last '@' saw company.com
+        // (GHSA-88gx-fmgj-xx9h), as GHSA-2rr7-3r8j-j22f did with bare text. The same mailbox
+        // written twice is still one mailbox, a comment holding an '@' left open in it is not
+        if (
+            addressParts.length &&
+            part.indexOf('@') >= 0 &&
+            (stripped.address !== addressParts[0] || stripped.comments.some(text => text.indexOf('@') >= 0))
+        ) {
+            noMailbox = true;
+        }
         for (const comment of stripped.comments) {
             addressComments.push(comment);
         }
         if (stripped.address) {
-            if (!addressParts.length) {
-                addressControlled = data.addressControl[index];
-            }
             addressParts.push(stripped.address);
         }
-    });
+    }
     data.address = addressParts;
+    // where the mailbox comes from, for the control character rule at the end
+    const fromAngle = addressParts.length > 0;
 
     // If no address was found, try to detect one from regular text
-    if (!data.address.length && data.text.length && !textFromComment) {
+    const fromText = !data.address.length && data.text.length > 0 && !textFromComment;
+    // the address comes out of the text, so text joined across a line break or a control
+    // character it held names a mailbox other readers end before that character
+    noMailbox = noMailbox || (fromText && (data.quotedAtGlued || data.textBroken || data.textSecondAt));
+    // the text run the address came out of, the runs from there on follow it in the field
+    let addressRun = -1;
+    if (fromText) {
         // Whitespace beside the '@' is CFWS, so 'user @ good.com' is read as one run. Both
         // tiers read the collapsed runs, and only a run an address comes out of is replaced
         // by its collapsed form, the display text keeps its spacing
-        const candidates = data.text.map(part => collapseAtSpacing(part));
+        const candidates: string[] = data.text.map((part: string) => collapseAtSpacing(part));
 
         // The first addr-spec in the text is the mailbox, as it is for a conformant parser
         // reading as far as it can. Taking the last one let a comment part two of them and
-        // pick the second, 'user@good.com (x) evil@evil.com' named evil.com, while the
-        // same two without the comment, one run, named good.com
-        for (i = 0; i < data.text.length; i++) {
-            // Security fix: Do not extract email addresses from quoted strings
-            // RFC 5321 allows @ inside quoted local-parts like "user@domain"@example.com
-            // Extracting emails from quoted text leads to misrouting vulnerabilities
+        // pick the second, 'user@good.com (x) evil@evil.com' went to evil.com, while the
+        // same two without the comment, one run, went to good.com
+        for (let i = 0; i < data.text.length; i++) {
+            // Security: Do not extract email addresses from quoted strings.
+            // RFC 5321 allows @ inside quoted local-parts like "user@domain"@example.com.
+            // Extracting emails from quoted text leads to misrouting vulnerabilities.
             // A run that is a quoted local part with its '@' and domain is an addr-spec of
             // its own, with the quoting put back on, and takes its turn like any other
             const local = data.quotedLocalAt[i];
@@ -996,41 +1469,93 @@ function _handleAddress(tokens: TokenList, from: number, to: number): Mailbox {
                     ? quoteLocalPart(data.text[i])
                     : '';
             if (quotedLocal || (!data.textWasQuoted[i] && isAddrSpec(candidates[i]))) {
+                // A dot in front, outside any quotes, that did not join the local part, see
+                // below. A quoted word never joins, so 'victim . "attacker"@corp.example' and
+                // '"victim"."attacker"@corp.example' are victim.attacker to a reader and
+                // attacker here. A quoted name that ends in a dot is just a name
+                noMailbox = noMailbox || (i > 0 && data.textEndsDot[i - 1]);
+                // and the same for the domain: a run behind it that did not join across the
+                // whitespace in between, as only folding whitespace joins
+                noMailbox =
+                    noMailbox ||
+                    dotAtEdge(
+                        candidates[i],
+                        '',
+                        i + 1 < data.text.length && !data.textWasQuoted[i + 1] ? data.text[i + 1] : ''
+                    );
+                addressRun = i;
                 data.address = [quotedLocal || candidates[i]];
-                addressControlled = data.textControl[i];
                 data.text.splice(i, 1);
                 data.textWasQuoted.splice(i, 1);
+                data.textEndsDot.splice(i, 1);
                 data.quotedLocalAt.splice(i, 1);
-                data.textControl.splice(i, 1);
                 break;
             }
         }
 
-        // still no address
+        // Try a looser regex match if strict match found nothing
         if (!data.address.length) {
-            for (i = 0; i < data.text.length; i++) {
-                // Security fix: Do not extract email addresses from quoted strings
+            let extracted = false;
+            for (let i = 0; i < data.text.length; i++) {
+                // Security: Do not extract email addresses from quoted strings
                 if (!data.textWasQuoted[i]) {
-                    // handles an email address that has more than one @. The strict tier
-                    // found nothing, so it spliced nothing and the indexes still line up
+                    // the strict tier found nothing, so it spliced nothing and the indexes still line up
                     const part = candidates[i];
-                    const start = looseAddressStart(part);
-                    if (start >= 0) {
-                        LOOSE_TEXT_ADDR.lastIndex = start;
+                    let remainder = data.text[i];
+
+                    const at = looseAddressStart(part);
+                    if (at >= 0) {
+                        LOOSE_TEXT_ADDR.lastIndex = at;
                         const match = LOOSE_TEXT_ADDR.exec(part);
                         if (match) {
                             data.address = [match[0].trim()];
-                            addressControlled = data.textControl[i];
-                            // the match takes the whitespace around the address along, so
-                            // the text on either side is joined with a single space
-                            data.text[i] = (part.slice(0, start) + ' ' + part.slice(start + match[0].length)).trim();
-                            break;
+                            addressRun = i;
+                            extracted = true;
+                            remainder = part.slice(0, at) + ' ' + part.slice(at + match[0].length);
+                            // A dot right in front of the address, across whitespace that did
+                            // not join it to the local part (U+00A0 and the like, see
+                            // isFoldingSpaceCode), leaves readers split on where the local part
+                            // starts: 'victim<U+00A0>.<U+00A0>attacker@corp.example'
+                            // The run in front ending in a dot counts the same when the address
+                            // opens this one, as for the strict tier above
+                            const before = part.slice(0, at).trimEnd();
+                            noMailbox =
+                                noMailbox || before.endsWith('.') || (!before && i > 0 && data.textEndsDot[i - 1]);
+                            // and a dot right behind it, in this run or the next, as for the domain above
+                            const after = part.slice(at + match[0].length).trimStart();
+                            const nextRun =
+                                i + 1 < data.text.length && !data.textWasQuoted[i + 1] ? data.text[i + 1] : '';
+                            noMailbox = noMailbox || dotAtEdge(data.address[0], '', after || nextRun);
                         }
                     }
-                    data.text[i] = data.text[i].trim();
+
+                    data.text[i] = remainder.trim();
+                    if (extracted) {
+                        break;
+                    }
                 }
             }
         }
+    }
+
+    // An address taken out of the display text names the mailbox only when no other text holds
+    // an '@' of its own: unquoted text anywhere, or quoted text from the address on, an
+    // unclosed quote included. Otherwise the field has a second domain in it, and
+    // 'user@evil.com @company.com' (whitespace of any kind, a comment or a quoted string in
+    // between) was delivered to evil.com with '@company.com' as the display name, while a
+    // validator reading the last '@' or the end of the string sees company.com
+    // (GHSA-2rr7-3r8j-j22f). The same mailbox written twice is still one mailbox. A quoted name
+    // holding an '@' in front of the mailbox stays a name. A local part that starts with a dot
+    // is the tail of one that did not join, as above
+    if (data.address.length && fromText) {
+        const found = data.address[0] as string;
+        noMailbox =
+            noMailbox ||
+            found.charAt(0) === '.' ||
+            data.text.some(
+                (part: string, k: number) =>
+                    (k >= addressRun || !data.textWasQuoted[k]) && part !== found && part.indexOf('@') >= 0
+            );
     }
 
     // If there's still no text but a comment exists, replace the two
@@ -1048,9 +1573,26 @@ function _handleAddress(tokens: TokenList, from: number, to: number): Mailbox {
     // point that still has to serve as the address carries its quoting in this flag
     const addressFromQuotedText = !data.address.length && data.textWasQuoted.some(wasQuoted => wasQuoted);
 
+    // A domain that the dot join below would assemble out of two quoted runs, the second one
+    // unclosed: '"victim@example.com"".attacker.net' read as victim@example.com.attacker.net,
+    // while RFC-lenient readers stop at the first closing quote and strict ones find a quoted
+    // local part with no domain. Readers disagree on the domain, so the entry names no mailbox
+    if (addressFromQuotedText) {
+        let lastAt = -1;
+        data.text.forEach((part: string, k: number) => {
+            if (part.indexOf('@') >= 0) {
+                lastAt = k;
+            }
+        });
+        const next = lastAt >= 0 ? data.text[lastAt + 1] : undefined;
+        if (next !== undefined && (data.text[lastAt].trimEnd().endsWith('.') || next.trimStart().startsWith('.'))) {
+            noMailbox = true;
+        }
+    }
+
     // Join values with spaces
-    let text = data.text.join(' ');
-    let addressValue = data.address.join(' ');
+    data.text = data.text.join(' ');
+    data.address = data.address.join(' ');
 
     // A field that is nothing but encoded words names the mailbox and is not one. The
     // decoded text used to be parsed again when it held an angle-addr, so a word decoding
@@ -1063,44 +1605,63 @@ function _handleAddress(tokens: TokenList, from: number, to: number): Mailbox {
     // `^=\?[^=]+?=$` could not match a base64 word whose padding puts an '=' inside it,
     // so whether a bare encoded word was decoded or left to become the address itself
     // came down to whether its payload happened to need padding.
-    if (!addressValue && isEncodedWordsOnly(text.trim())) {
-        return { address: '', name: decodeWords(text) };
+    if (!data.address && isEncodedWordsOnly(data.text.trim())) {
+        return { address: '', name: decodeWords(data.text) };
     }
 
-    if (addressFromQuotedText && text.indexOf('@') >= 0) {
+    if (addressFromQuotedText && data.text.indexOf('@') >= 0) {
+        // A quoted run with no '@' in it is a display name and nothing else, so it stays
+        // where it is. Moving it over anyway made a comment the mailbox was read from:
+        // '"Display Name" <(a comment)>' handed on 'Display Name' as the address with the
+        // comment as the name, and a quoted name holding a ',' or a ';' became an address
+        // that reads as two recipients once a consumer writes it back into a header.
+        //
         // The mailbox is still sitting in the text, so it moves over here and is quoted
         // before the recovery below rather than after it. Anything else the text holds
         // came along with it: a comment ends the domain but leaves the atoms behind it in
-        // the same text, so '"user"@example.com(x)evil.com' would otherwise hand on
-        // 'user@example.com evil.com', a second domain riding along in a value that is no
-        // addr-spec at all. Putting the quotes back first is what lets the recovery tell
-        // the whitespace a quoted local part may carry from the wreckage trailing one
+        // the same text, and '"user"@example.com(x)evil.com' was handed on as the address
+        // 'user@example.com evil.com', a second domain riding into the envelope recipient
+        // on a value that is no addr-spec at all (GHSA-g57g-f23g-4646). Putting the quotes
+        // back first is what lets the recovery tell the whitespace an addr-spec may carry
+        // from the wreckage trailing one, as only a quoted local part may hold whitespace
         // The quotes are gone at this point, so the '@' the domain splits off at is the
         // last one, not the single one collapseAtSpacing insists on
-        addressValue = quoteLocalPart(joinAtSpacing(text, domainAt(text)));
-        addressControlled = data.textControl.some(Boolean);
-        text = '';
+        data.address = quoteLocalPart(joinAtSpacing(data.text, domainAt(data.text)));
+        data.text = '';
     }
 
-    ({ address: addressValue, text } = recoverAddrSpec(addressValue, text));
+    noMailbox = recoverAddrSpec(data) || noMailbox;
 
     // a comment names the mailbox only when nothing else does, as one outside the brackets
-    if (!text && addressComments.length) {
-        text = addressComments.join(' ');
+    if (!data.text && addressComments.length) {
+        data.text = addressComments.join(' ');
         textFromComment = true;
     }
 
-    let mailbox = addressValue || (textFromComment ? '' : text) || '';
-    let rawName = text || addressValue || '';
+    // the address handed on below, whichever field it comes out of
+    noMailbox = noMailbox || localHoldsAt(data.address || (textFromComment ? '' : data.text));
 
     // A control character has no place in an addr-spec. Left out, as it is from a name,
     // 'ceo@vic\x01tim.example' read as ceo@victim.example where Python keeps the character
-    // and reads a domain no one can authenticate for, so a run that held one names no
-    // mailbox. Nor is the address shown as the name, which would be the same clean
-    // looking address again. Decided for the whole run, as a control character the
-    // extraction read as a delimiter would otherwise leave a clean address beside it
-    if (mailbox && (addressControlled || (!addressValue && data.textControl.some(Boolean)))) {
-        if (rawName === mailbox) {
+    // and reads a domain no one can authenticate for, so a mailbox read out of text or an
+    // angle-addr that held one names no mailbox. Nor is the address shown as the name, which
+    // would be the same clean looking address again, so this comes before the fallback to
+    // the text of the entry below
+    const controlled = fromAngle ? data.addressControl : data.textControl;
+
+    if (noMailbox && !controlled) {
+        // nothing goes to any of the mailboxes the entry could be read as, so a consumer
+        // fails rather than reading one of them, and the text is kept as the name
+        return { address: '', name: decodeWords(entryText(tokens, from, to)) };
+    }
+
+    let mailbox: string = data.address || (textFromComment ? '' : data.text) || '';
+    let rawName: string = data.text || data.address || '';
+
+    if (controlled) {
+        // the name keeps no address either: the recovery may have left the run that held the
+        // control character in the text, and shown on its own, cleaned, it reads as the sender
+        if (rawName === mailbox || rawName.indexOf('@') >= 0) {
             rawName = '';
         }
         mailbox = '';
@@ -1116,7 +1677,7 @@ function _handleAddress(tokens: TokenList, from: number, to: number): Mailbox {
     // which also catches a name that decodes to the address itself. Comparing only the
     // decoded name kept a name that mixes an encoded word with plain text as the address
     if (address.address === rawName || address.address === address.name) {
-        if (address.address.match(/@/)) {
+        if (/@/.test(address.address || '')) {
             address.name = '';
         } else {
             address.address = '';
@@ -1127,41 +1688,38 @@ function _handleAddress(tokens: TokenList, from: number, to: number): Mailbox {
 }
 
 /**
- * Tokenizer for address field strings
+ * Creates a Tokenizer object for tokenizing address field strings
+ *
+ * @constructor
+ * @param str Address field string
  */
 class Tokenizer {
     str: string;
     operatorCurrent: string;
     operatorExpecting: string;
-    /** index of the text run being collected, -1 when none is */
+    /** Index of the text run being collected, -1 when none is */
     node: number;
     escaped: boolean;
     inDomainLiteral: boolean;
-    /** the last addr-spec character seen was an "@", with only whitespace or comments since */
+    /** The last addr-spec character seen was an "@", with only whitespace or comments since */
     afterAt: boolean;
-    /** a group has opened and its ';' has not been seen yet */
+    /** A group has opened and its ';' has not been seen yet */
     inGroup: boolean;
-    /** a quoted string is open inside the angle-addr being collected */
+    /** A quoted string is open inside the angle-addr being collected */
     innerQuoted: boolean;
     /**
-     * comment depth inside the angle-addr or group being collected, or of the comments nested
-     * in the comment being collected
+     * Comment depth inside the angle-addr being collected, or of the comments nested in the
+     * comment being collected
      */
     innerComment: number;
-    /** a domain literal is open inside the angle-addr being collected */
+    /** A domain literal is open inside the angle-addr being collected */
     innerLiteral: boolean;
-    /** the previous character inside an inner quoted string or comment was a backslash */
+    /** The previous character inside an inner quoted string or comment was a backslash */
     innerEscaped: boolean;
     list: TokenList;
-    /**
-     * Operator tokens and which tokens are expected to end the sequence
-     */
-    operators: Record<string, string>;
+    operators: { [operator: string]: string };
 
-    /**
-     * @param str Address field string
-     */
-    constructor(str: string) {
+    constructor(str?: string | null) {
         this.str = (str || '').toString();
         this.operatorCurrent = '';
         this.operatorExpecting = '';
@@ -1176,7 +1734,9 @@ class Tokenizer {
         this.innerEscaped = false;
 
         this.list = new TokenList(this.str);
-
+        /**
+         * Operator tokens and which tokens are expected to end the sequence
+         */
         this.operators = {
             '"': '"',
             '(': ')',
@@ -1214,7 +1774,7 @@ class Tokenizer {
         const slots = list.slots;
         let kept = 0;
         for (let i = 0, count = list.length; i < count; i++) {
-            const kind = slots[i * 3];
+            let kind = slots[i * 3];
             let start = slots[i * 3 + 1];
             let end = slots[i * 3 + 2];
 
@@ -1224,6 +1784,10 @@ class Tokenizer {
                     continue;
                 }
                 list.cleaned.set(kept, value);
+                // the edges of the run are trimmed off its value, only what sits inside it joins anything
+                if (!(kind & TOKEN_ESCAPES) && hasHardBreak(str, list.contentStart(i), list.contentEnd(i))) {
+                    kind |= TOKEN_BROKEN;
+                }
             } else if (!(kind & TOKEN_OPERATOR)) {
                 while (start < end && isSpaceCode(str.charCodeAt(start))) {
                     start++;
@@ -1296,17 +1860,18 @@ class Tokenizer {
      * @param i Offset of the character in the field
      */
     checkChar(chr: string, i: number): void {
-        // Track RFC 5322 domain-literals ("[" *dtext "]"). The ":" of an IPv6 address-literal
-        // (user@[IPv6:2001:db8::1]) is dtext and must not be read as the group delimiter while
-        // inside the brackets. That is the only operator the literal hides: letting it hide
-        // the others as well meant a "[" could turn the comment, quoted string or angle-addr
-        // after it into text and pick a different mailbox, '[ ( ] <a@victim.com> ) <b@evil.com>'
-        // yielded a@victim.com where RFC 5322 reads b@evil.com. A "[" also only opens a literal
-        // right after the "@" of an addr-spec, so the group delimiter of a display name
-        // holding one stays intact. Quoted strings and comments are handled via
-        // operatorExpecting, so this state is only entered when no operator is open. The list
-        // separators "," and ";" always end the literal, so that an unclosed "[" can not
-        // swallow later recipients.
+        // Track RFC 5322 domain-literals ("[" *dtext "]"). The ":" of an IPv6
+        // address-literal (user@[IPv6:2001:db8::1]) is dtext and must not be treated as
+        // the group delimiter while inside the brackets. That is the only operator the
+        // literal hides: letting it hide the others as well meant a "[" could turn the
+        // comment, quoted string or angle-addr after it into text and pick a different
+        // mailbox, '[ ( ] <a@victim.com> ) <b@evil.com>' yielded a@victim.com where
+        // RFC 5322 reads b@evil.com. A "[" also only opens a literal right after the "@"
+        // of an addr-spec, so the group delimiter of a display name holding one stays
+        // intact. Quoted strings and comments are handled separately via
+        // operatorExpecting, so only enter this state when no operator is open. The list
+        // separators "," and ";" always end the literal (and split the address list) so
+        // that an unclosed "[" cannot swallow later recipients.
         if (!this.escaped && !this.operatorExpecting) {
             if (!this.inDomainLiteral && chr === '[' && this.afterAt) {
                 this.inDomainLiteral = true;
@@ -1380,7 +1945,7 @@ class Tokenizer {
             this.escaped = false;
             this.resetInner();
             return;
-        } else if ((this.operatorExpecting === '"' || this.operatorExpecting === ')') && chr === '\\') {
+        } else if (['"', "'", ')'].includes(this.operatorExpecting) && chr === '\\') {
             // A backslash escapes the next character inside a quoted string and inside a
             // comment alike (RFC 5322 3.2.2, ccontent includes quoted-pair). Honouring it
             // only in quoted strings let an escaped parenthesis close the comment, which
@@ -1501,17 +2066,31 @@ class Tokenizer {
  * [{name:"Joe Foo", address:""}, {name:"PhD", address:"joe@example.com"}]. A name-only entry
  * followed by an entry with both name and address is recombined. Walked back to front so
  * that a run of fragments folds into one entry in a single pass. Splicing each fragment out
- * of the list instead would be quadratic.
+ * of the list instead would cost O(n^2).
+ *
+ * An entry that names no mailbox although its text holds an '@' is no name fragment but a
+ * mailbox readers disagree on, and stays an entry of its own. Folded into the name of the
+ * next one, 'a@b.com@evil.com, A <ceo@victim.example>' read as the single mailbox
+ * ceo@victim.example, while a reader that takes the first entry for a mailbox sees evil.com.
  *
  * @param list Parsed entries, in order
+ * @param whole Entries that are never folded into the next one
  * @return The entries with the fragments folded in
  */
-function mergeNameFragments<T extends Address>(list: T[]): T[] {
+function mergeNameFragments<T extends Address>(list: T[], whole: Set<Address>): T[] {
     const merged: T[] = [];
     for (let i = list.length - 1; i >= 0; i--) {
         const current = list[i];
         const next = merged.length ? merged[merged.length - 1] : null;
-        if (next && current.address === '' && current.name && !current.group && next.address && next.name) {
+        if (
+            next &&
+            current.address === '' &&
+            current.name &&
+            !current.group &&
+            !whole.has(current) &&
+            next.address &&
+            next.name
+        ) {
             next.name = current.name + ', ' + next.name;
         } else {
             merged.push(current);
@@ -1525,21 +2104,24 @@ function mergeNameFragments<T extends Address>(list: T[]): T[] {
  *
  * A group used to be cut out of the field at the ';' that ends it and parsed again as an
  * address list of its own, recursively, so every level of nesting parsed what was left of
- * the field once more. RFC 5322 does not nest groups at all, and the nested ones were
- * flattened anyway. The tokens are now walked once: a ':' opens a group, its members are
- * read as they come, a ';' closes it. A ':' inside an open group stands for a group nested
- * in it, whose name is dropped and whose members belong to the outer one, and the first ';'
- * ends the group, nested or not, as before.
+ * the field once more and the depth had to be capped. RFC 5322 does not nest groups at all,
+ * and the nested ones were flattened anyway. The tokens are now walked once: a ':' opens a
+ * group, its members are read as they come, a ';' closes it. A ':' inside an open group
+ * stands for a group nested in it, whose name is dropped and whose members belong to the
+ * outer one, which is how they were flattened before. The first ';' ends the group, nested
+ * or not, as it did.
  *
  * @param str Address field
  * @return An array of address objects
  */
-function parseAddressList(str: string): Address[] {
+function parseAddressList(str: string | null | undefined): Address[] {
     const tokens = new Tokenizer(str).tokenize();
 
     const parsedAddresses: Address[] = [];
     let group: AddressGroup | null = null;
     let members: Mailbox[] = [];
+    // entries that name no mailbox although their text holds an '@', see mergeNameFragments
+    const whole = new Set<Address>();
 
     // Every address is handed over as the range of the token list it covers, as soon as the
     // separator after it is seen. Copying the tokens of each address into an array of its own,
@@ -1563,20 +2145,28 @@ function parseAddressList(str: string): Address[] {
         }
 
         if (i > from) {
-            // Appended in place. Rebuilding the list with concat() for every address copies
-            // everything parsed so far and is quadratic in the number of addresses.
-            (group ? members : parsedAddresses).push(_handleAddress(tokens, from, i));
+            // Appended in place. Rebuilding the accumulator with concat() would copy every
+            // entry collected so far on each address, making a flat list cost O(n^2).
+            const address = _handleAddress(tokens, from, i);
+            if (!address.address && indexOfAt(tokens.str, tokens.contentStart(from), tokens.contentEnd(i - 1)) >= 0) {
+                whole.add(address);
+            }
+            if (group) {
+                members.push(address);
+            } else {
+                parsedAddresses.push(address);
+            }
         }
         from = i + 1;
 
         if (group && (operator === ';' || i === len)) {
-            group.group = mergeNameFragments(members);
+            group.group = mergeNameFragments(members, whole);
             parsedAddresses.push(group);
             group = null;
         }
     }
 
-    return mergeNameFragments(parsedAddresses);
+    return mergeNameFragments(parsedAddresses, whole);
 }
 
 /**
@@ -1598,14 +2188,13 @@ function addressParser(str: string, options?: AddressParserOptions): Address[] {
     const parsedAddresses = parseAddressList(str);
 
     if (options && options.flatten) {
-        let addresses: Mailbox[] = [];
-        let walkAddressList = (list: Address[]): void => {
+        const addresses: Mailbox[] = [];
+        const walkAddressList = (list: Address[]): void => {
             list.forEach(address => {
                 if (address.group) {
                     return walkAddressList(address.group);
-                } else {
-                    addresses.push(address);
                 }
+                addresses.push(address);
             });
         };
         walkAddressList(parsedAddresses);
@@ -1615,5 +2204,4 @@ function addressParser(str: string, options?: AddressParserOptions): Address[] {
     return parsedAddresses;
 }
 
-// expose to the world
 export default addressParser;

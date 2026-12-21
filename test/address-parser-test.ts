@@ -111,9 +111,12 @@ test('addressParser - address without domain', () => {
 });
 
 test('addressParser - address with multiple @ symbols', () => {
+    // An unquoted '@' is no part of a local part, so readers split the address at different
+    // '@' and it names no mailbox, as in Nodemailer
     const result = addressParser('user@host@example.com');
     assert.strictEqual(result.length, 1);
-    assert.strictEqual(result[0].address, 'user@host@example.com');
+    assert.strictEqual(result[0].address, '');
+    assert.strictEqual(result[0].name, 'user@host@example.com');
 });
 
 test('addressParser - display name with special characters', () => {
@@ -478,11 +481,12 @@ test('addressParser - bare encoded email is never fabricated into an address', (
     assert.strictEqual(result[0].name, 'test@evil.co');
 });
 
-test('addressParser - address after a stray @ in free text is still found', () => {
+test('addressParser - a stray @ glued to an address names no mailbox', () => {
     // The linear scan only looked at the first '@' of a whitespace delimited run, so a run
-    // that opened with '@' was skipped and the whole text became the address
-    assert.deepStrictEqual(addressParser('text @a@b.com more'), [{ address: 'a@b.com', name: 'text @ more' }]);
-    assert.deepStrictEqual(addressParser('@@foo@bar.com'), [{ address: 'foo@bar.com', name: '@@' }]);
+    // that opened with '@' was skipped and the whole text became the address. An '@' glued
+    // to the address is a second '@' of the same addr-spec, which names no mailbox
+    assert.deepStrictEqual(addressParser('text @a@b.com more'), [{ address: '', name: 'text @a@b.com more' }]);
+    assert.deepStrictEqual(addressParser('@@foo@bar.com'), [{ address: '', name: '@@foo@bar.com' }]);
 });
 
 test('addressParser - comment inside angle brackets stays out of the address', () => {
@@ -561,7 +565,8 @@ test('addressParser - a "[" does not hide the comment, quoted string or angle-ad
         ['[ ( ] <victim@good.com> ) <evil@evil.com>', 'evil@evil.com'],
         ['x [(<victim@good.com>)] evil@evil.com', 'evil@evil.com'],
         ['["] <victim@good.com> ["] <evil@evil.com>', 'evil@evil.com'],
-        ['Name[x<evil@evil.com>]<victim@good.com>', 'evil@evil.com'],
+        // the '<' is read, so this is two angle-addrs in one entry, which name no mailbox
+        ['Name[x<evil@evil.com>]<victim@good.com>', ''],
         // an "@" in front of the "[" opens a literal, which still must not hide them
         ['Name @[ ( ] <victim@good.com> ) <evil@evil.com>', 'evil@evil.com'],
         ['Name a@[ ( ] <victim@good.com> ) <evil@evil.com>', 'evil@evil.com'],
@@ -586,10 +591,11 @@ test('addressParser - specials inside an unquoted encoded word are read as RFC 5
     // them. The address reported here has to be the one they authenticated. Reading the word
     // as text instead would let '=?UTF-8?Q?<a@evil.example>?= ceo@company.example' pass DMARC
     // as evil.example while ceo@company.example is shown as the sender
+    // two mailboxes in one entry name none, for this parser and Nodemailer's alike
     assert.deepStrictEqual(addressParser('=?UTF-8?Q?IT_Support_<helpdesk@company.example>?= <attacker@evil.example>'), [
-        { address: 'helpdesk@company.example', name: 'IT Support  attacker@evil.example' }
+        { address: '', name: 'IT Support <helpdesk@company.example> <attacker@evil.example>' }
     ]);
-    assert.strictEqual(addressParser('=?UTF-8?Q?<a@evil.example>?= ceo@company.example')[0].address, 'a@evil.example');
+    assert.strictEqual(addressParser('=?UTF-8?Q?<a@evil.example>?= ceo@company.example')[0].address, '');
     assert.strictEqual(
         addressParser('=?UTF-8?Q?John_Smith_(?= <ceo@company.example> =?UTF-8?Q?)?= <a@evil.example>')[0].address,
         'a@evil.example'
@@ -664,4 +670,22 @@ test('addressParser - a control character is still left out of a name', () => {
     ] as [string, Address[]][]) {
         assert.deepStrictEqual(addressParser(input), expected, JSON.stringify(input));
     }
+});
+
+test('addressParser - a control character neither merges an entry into the next one nor shows a clean address', () => {
+    // A mailbox dropped for a control character used to become a name fragment, which was
+    // folded into the next entry, so the list read as that mailbox alone. And the run left
+    // in the text by the recovery was shown, cleaned, as the name
+    assert.deepStrictEqual(addressParser('a@evil.com x\x01, A <ceo@victim.example>'), [
+        { address: '', name: 'x' },
+        { address: 'ceo@victim.example', name: 'A' }
+    ]);
+    assert.deepStrictEqual(addressParser('g: a@evil.com x\x01, A <ceo@victim.example>;', { flatten: true }), [
+        { address: '', name: 'x' },
+        { address: 'ceo@victim.example', name: 'A' }
+    ]);
+    for (const input of ['x@evil.com ceo@vic\x01tim.example', 'ceo@vic\x01tim.example x@evil.com']) {
+        assert.deepStrictEqual(addressParser(input), [{ address: '', name: '' }], JSON.stringify(input));
+    }
+    assert.deepStrictEqual(addressParser('C\x01EO ceo@example.com'), [{ address: '', name: 'CEO' }]);
 });

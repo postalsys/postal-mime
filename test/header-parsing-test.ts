@@ -780,3 +780,34 @@ test('a From domain with whitespace or a comment beside a dot is read whole', as
     const control = await PostalMime.parse('From: CEO <ceo@vic\x01tim.example>\r\nSubject: x\r\n\r\nx');
     assert.deepStrictEqual(control.from, { address: '', name: 'CEO' });
 });
+
+test('a From address cut short at a Unicode space beside a dot names no mailbox (GHSA-mj7g-3mmm-m3wc)', async () => {
+    // Python's email package joins the domain across these without a defect, so reporting the
+    // part in front of the space showed a sender domain that no RFC 5322 reader authenticated
+    for (const space of ['\u00a0', '\u1680', '\u2002', '\u2007', '\u2009', '\u202f', '\u3000', '\ufeff']) {
+        for (const from of [
+            `CEO <ceo@victim.example${space}.evil.example>`,
+            `ceo@victim.example${space}.evil.example`,
+            `CEO <ceo@victim.example.${space}evil.example>`,
+            `CEO <ceo${space}.attacker@victim.example>`
+        ]) {
+            const email = await PostalMime.parse(Buffer.from(`From: ${from}\r\nSubject: x\r\n\r\nx`));
+            assert.strictEqual(email.from!.address, '', JSON.stringify(from));
+        }
+    }
+});
+
+test('a From header with two mailboxes in one entry names no mailbox', async () => {
+    for (const from of [
+        'CEO <ceo@victim.example> <attacker@evil.example>',
+        '<ceo@victim.example> <@evil.example',
+        'ceo@victim.example@evil.example',
+        'ceo@victim.example\\@evil.example'
+    ]) {
+        const email = await PostalMime.parse(`From: ${from}\r\nSubject: x\r\n\r\nx`);
+        assert.strictEqual(email.from!.address, '', from);
+    }
+
+    const same = await PostalMime.parse('From: CEO <ceo@victim.example> <ceo@victim.example>\r\nSubject: x\r\n\r\nx');
+    assert.strictEqual(same.from!.address, 'ceo@victim.example');
+});
