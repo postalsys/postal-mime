@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.2.2](https://github.com/postalsys/postal-mime/compare/v4.2.1...v4.2.2) (2026-12-21)
+
+
+### Bug Fixes
+
+* name no mailbox where readers would disagree on the address, as nodemailer 10.6.10 does ([7e6fa61](https://github.com/postalsys/postal-mime/commit/7e6fa612d0a115d144a4d79a19cc709d533ce283))
+
 ## [4.2.1](https://github.com/postalsys/postal-mime/compare/v4.2.0...v4.2.1) (2026-11-10)
 
 
