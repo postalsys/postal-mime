@@ -569,7 +569,7 @@ class Parser {
     refuse(from: number, to: number, comment: string): Mailbox {
         const raw = this.source(from, to);
         if (from < to && raw.includes('@')) {
-            return { address: '', name: collapse(raw) };
+            return { address: '', name: CONTROL_CHAR.test(raw) ? this.controlledName(from, to) : collapse(raw) };
         }
         // plain display text, stray brackets only get in the way
         return { address: '', name: this.name(from, to, false) || comment };
@@ -587,11 +587,11 @@ class Parser {
     }
 
     /** Name of an entry that is refused for a control character. Cleaned, its address would look like a valid one */
-    controlledName(brackets: Brackets | null, from: number, to: number): string {
+    controlledName(from: number, to: number): string {
         const [first, last] = this.trim(from, to);
-        const start = brackets ? brackets.nameTo : this.lastWordWithAt(first, last);
+        const start = this.brackets(from, to)?.nameTo ?? this.lastWordWithAt(first, last);
         const name = this.name(from, start < 0 ? to : start);
-        return name.includes('@') ? '' : name;
+        return decodeWords(name).includes('@') ? '' : name;
     }
 
     /** Finds the last '<' of an entry and what belongs to it, null when the entry has no '<' */
@@ -642,7 +642,7 @@ class Parser {
             return { address: '', name: collapse(this.source(from, to)) };
         }
         if (this.hasControl(brackets ? brackets.start : from, brackets ? brackets.close : to)) {
-            return { address: '', name: this.controlledName(brackets, from, to) };
+            return { address: '', name: this.controlledName(from, to) };
         }
         const read = brackets ? this.bracketed(brackets, from, to) : this.content(from, to);
         if (!read) {

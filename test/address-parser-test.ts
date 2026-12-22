@@ -637,6 +637,11 @@ test('addressParser - an addr-spec holding a control character names no mailbox'
         ['x <ceo@victim.example \x01>', [{ address: '', name: 'x' }]],
         ['"a\x01b"@x.example', [{ address: '', name: '' }]],
         ['C\x01EO ceo@victim.example', [{ address: '', name: 'CEO' }]],
+        // refused for another reason, the name still must not show the address without it
+        ['ce\x00o@victim.example <>', [{ address: '', name: '' }]],
+        ['ce\x00o@victim.example (', [{ address: '', name: '' }]],
+        ['"ce\x00o@victim.example" <x', [{ address: '', name: '' }]],
+        ['=?utf-8?q?ceo=40victim.example?= <ev\x00il@x.example>', [{ address: '', name: '' }]],
         [
             'x <a@b.example>, ceo@vic\x01tim.example, y <c@d.example>',
             [
