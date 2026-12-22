@@ -137,7 +137,7 @@ test('an address after a long whitespace run is extracted in linear time', async
     const run = ' '.repeat(128 * 1024);
     const email = await timed(() => PostalMime.parse(`To: x${run}!a@b.c\r\n\r\nx`));
 
-    assert.deepStrictEqual(email.to, [{ address: 'a@b.c', name: `x${run}!` }]);
+    assert.deepStrictEqual(email.to, [{ address: '!a@b.c', name: 'x' }]);
 });
 
 test('an encoded word that decodes to an unclosed angle bracket parses in linear time', async () => {

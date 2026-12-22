@@ -890,7 +890,7 @@ test('From header with a quoted local part keeps the quotes in the parsed addres
         'From: "user@evil.com"@good.com\r\nTo: Name <to@example.com(x)evil.com>\r\nSubject: test\r\n\r\nbody\r\n';
     const email = await PostalMime.parse(mail);
     assert.deepStrictEqual(email.from, { address: '"user@evil.com"@good.com', name: '' });
-    assert.deepStrictEqual(email.to, [{ address: 'to@example.com', name: 'Name evil.com' }]);
+    assert.deepStrictEqual(email.to, [{ address: '', name: 'Name <to@example.com(x)evil.com>' }]);
 });
 
 // RFC 2046 5.1.1: the CRLF in front of a boundary belongs to the boundary, not to the part

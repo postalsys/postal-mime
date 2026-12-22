@@ -808,6 +808,6 @@ test('a From header with two mailboxes in one entry names no mailbox', async () 
         assert.strictEqual(email.from!.address, '', from);
     }
 
-    const same = await PostalMime.parse('From: CEO <ceo@victim.example> <ceo@victim.example>\r\nSubject: x\r\n\r\nx');
+    const same = await PostalMime.parse('From: ceo@victim.example <ceo@victim.example>\r\nSubject: x\r\n\r\nx');
     assert.strictEqual(same.from!.address, 'ceo@victim.example');
 });

@@ -168,10 +168,9 @@ test('addressParser - unclosed angle bracket', () => {
     assert.strictEqual(result[0].address, 'john@example.com');
 });
 
-test('addressParser - unclosed comment', () => {
+test('addressParser - unclosed comment names no mailbox', () => {
     const result = addressParser('john@example.com (John Doe');
-    assert.strictEqual(result.length, 1);
-    assert.strictEqual(result[0].address, 'john@example.com');
+    assert.deepStrictEqual(result, [{ address: '', name: 'john@example.com (John Doe' }]);
 });
 
 test('addressParser - nested comments', () => {
@@ -283,10 +282,12 @@ test('addressParser - nested group flattening', () => {
     assert.ok(Array.isArray(result[0].group));
 });
 
-test('addressParser - email extraction from text without angle brackets', () => {
+test('addressParser - an address is not searched for in a text', () => {
     const result = addressParser('Contact John at john@example.com for details');
-    assert.strictEqual(result.length, 1);
-    assert.strictEqual(result[0].address, 'john@example.com');
+    assert.deepStrictEqual(result, [{ address: '', name: 'Contact John at john@example.com for details' }]);
+    assert.deepStrictEqual(addressParser('Contact John at john@example.com'), [
+        { address: 'john@example.com', name: 'Contact John at' }
+    ]);
 });
 
 test('addressParser - no false positives from quoted @ symbols in text extraction', () => {
@@ -419,14 +420,13 @@ test('addressParser - RFC 2047 encoded full address with angle brackets names no
     assert.deepStrictEqual(result, [{ address: '', name: 'Joe <j@a.co>' }]);
 });
 
-test('addressParser - RFC 2047 encoded full address with angle brackets should work (QP)', () => {
-    // In QP encoding, < and > are tokenizer operators, so the MIME word gets
-    // split and the address is extracted directly from angle brackets.
-    // The underscore before < decodes to a space, leaving a trailing space in the name.
-    const result = addressParser('=?utf-8?Q?John_<john@a.co>?=');
-    assert.strictEqual(result.length, 1);
-    assert.strictEqual(result[0].address, 'john@a.co');
-    assert.strictEqual(result[0].name.trim(), 'John');
+test('addressParser - an encoded word that holds an unencoded @ makes the mailbox ambiguous', () => {
+    // no encoded word of a phrase may hold an '@' (RFC 2047 5.3), so a reader that does not decode sees two addresses
+    assert.deepStrictEqual(addressParser('=?utf-8?Q?john@a.co?= <john@a.co>'), [
+        { address: '', name: 'john@a.co <john@a.co>' }
+    ]);
+    assert.deepStrictEqual(addressParser('=?utf-8?Q?John_<john@a.co>?='), [{ address: '', name: 'John <john@a.co>' }]);
+    assert.deepStrictEqual(addressParser('=?utf-8?Q?john=40a.co?= <john@a.co>'), [{ address: 'john@a.co', name: '' }]);
 });
 
 test('addressParser - RFC 2047 encoded bare email with base64 padding does not fabricate address', () => {
@@ -522,7 +522,7 @@ test('addressParser - line breaks carried by an encoded word do not reach the na
     ]);
 });
 
-test('addressParser - angle brackets holding more than a mailbox keep only the mailbox', () => {
+test('addressParser - angle brackets may hold words in front of the mailbox, but not behind it', () => {
     assert.deepStrictEqual(addressParser('<user@example.com user@example.com>'), [
         { address: 'user@example.com', name: '' }
     ]);
@@ -530,7 +530,7 @@ test('addressParser - angle brackets holding more than a mailbox keep only the m
         { address: 'user@example.com', name: 'example.com' }
     ]);
     assert.deepStrictEqual(addressParser('<"a b"@example.com trailing junk>'), [
-        { address: '"a b"@example.com', name: 'trailing junk' }
+        { address: '', name: '<"a b"@example.com trailing junk>' }
     ]);
 });
 
@@ -545,7 +545,7 @@ test('addressParser - display name mixing an encoded word with text is not kept 
     assert.deepStrictEqual(addressParser('"=?utf-8?Q?J=C3=B6rg?= Doe"'), [{ address: '', name: 'Jörg Doe' }]);
     assert.deepStrictEqual(addressParser('<=?utf-8?Q?J=C3=B6rg?=>'), [{ address: '', name: 'Jörg' }]);
     // a name that decodes to the address is still dropped as before
-    assert.deepStrictEqual(addressParser('=?utf-8?Q?a@b.com?= <a@b.com>'), [{ address: 'a@b.com', name: '' }]);
+    assert.deepStrictEqual(addressParser('=?utf-8?Q?a=40b.com?= <a@b.com>'), [{ address: 'a@b.com', name: '' }]);
 });
 
 test('addressParser - an encoded word is never re-parsed into an address', () => {
@@ -563,15 +563,17 @@ test('addressParser - a "[" does not hide the comment, quoted string or angle-ad
     // operators as well picked a different mailbox than the one RFC 5322 reads
     const cases: [string, string][] = [
         ['[ ( ] <victim@good.com> ) <evil@evil.com>', 'evil@evil.com'],
-        ['x [(<victim@good.com>)] evil@evil.com', 'evil@evil.com'],
+        // brackets are no part of a phrase, and only words may stand in front of a bare address
+        ['x [(<victim@good.com>)] evil@evil.com', ''],
         ['["] <victim@good.com> ["] <evil@evil.com>', 'evil@evil.com'],
         // the '<' is read, so this is two angle-addrs in one entry, which name no mailbox
         ['Name[x<evil@evil.com>]<victim@good.com>', ''],
-        // an "@" in front of the "[" opens a literal, which still must not hide them
-        ['Name @[ ( ] <victim@good.com> ) <evil@evil.com>', 'evil@evil.com'],
-        ['Name a@[ ( ] <victim@good.com> ) <evil@evil.com>', 'evil@evil.com'],
-        ['"x"@[ ( ] <victim@good.com> ) <evil@evil.com>', 'evil@evil.com'],
-        ['Name @[ " ] <victim@good.com> " <evil@evil.com>', 'evil@evil.com']
+        // an "@" in front of the "[" opens a literal, which still must not hide them. Text
+        // with an unquoted "@" in front of the mailbox makes it ambiguous
+        ['Name @[ ( ] <victim@good.com> ) <evil@evil.com>', ''],
+        ['Name a@[ ( ] <victim@good.com> ) <evil@evil.com>', ''],
+        ['"x"@[ ( ] <victim@good.com> ) <evil@evil.com>', ''],
+        ['Name @[ " ] <victim@good.com> " <evil@evil.com>', '']
     ];
     for (const [input, address] of cases) {
         const result = addressParser(input);
@@ -677,11 +679,11 @@ test('addressParser - a control character neither merges an entry into the next 
     // folded into the next entry, so the list read as that mailbox alone. And the run left
     // in the text by the recovery was shown, cleaned, as the name
     assert.deepStrictEqual(addressParser('a@evil.com x\x01, A <ceo@victim.example>'), [
-        { address: '', name: 'x' },
+        { address: '', name: '' },
         { address: 'ceo@victim.example', name: 'A' }
     ]);
     assert.deepStrictEqual(addressParser('g: a@evil.com x\x01, A <ceo@victim.example>;', { flatten: true }), [
-        { address: '', name: 'x' },
+        { address: '', name: '' },
         { address: 'ceo@victim.example', name: 'A' }
     ]);
     for (const input of ['x@evil.com ceo@vic\x01tim.example', 'ceo@vic\x01tim.example x@evil.com']) {
