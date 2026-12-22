@@ -452,7 +452,9 @@ export default class PostalMime {
             case 'text/calendar':
             case 'application/ics': {
                 if (node.contentType.parsed.params.method) {
-                    attachment.method = node.contentType.parsed.params.method.toString().toUpperCase().trim();
+                    // An RFC 2231 method is percent decoded without folding, since the same
+                    // decoder produces the boundary, so the fold happens here, see foldLineBreaks
+                    attachment.method = foldLineBreaks(node.contentType.parsed.params.method).toUpperCase().trim();
                 }
 
                 // Enforce into unicode, ending in exactly one newline. The trailing
