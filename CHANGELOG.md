@@ -1,5 +1,17 @@
 # Changelog
 
+## [4.3.0](https://github.com/postalsys/postal-mime/compare/v4.2.2...v4.3.0) (2026-12-22)
+
+
+### Features
+
+* read an address only when all of it is one ([cacb455](https://github.com/postalsys/postal-mime/commit/cacb4555acb48d6dd92a9f1e973dd243c067e38c))
+
+
+### Bug Fixes
+
+* do not show an address without its control character as the name ([19a590b](https://github.com/postalsys/postal-mime/commit/19a590babad8323989a7fac54ba970f91f93992d))
+
 ## [4.2.2](https://github.com/postalsys/postal-mime/compare/v4.2.1...v4.2.2) (2026-12-21)
 
 
