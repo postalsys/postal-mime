@@ -736,7 +736,13 @@ test('a line break in an RFC 2231 boundary still makes the boundary unmatchable'
         '--b c\r\nContent-Type: application/octet-stream; name=payload.exe\r\n\r\nMZ\r\n' +
         '--b c--\r\n';
     const email = await PostalMime.parse(mail);
-    assert.strictEqual(email.text, undefined);
+    // no line matches the boundary, so the body is plain text and no part is found
+    assert.strictEqual(
+        email.text,
+        '--b c\nContent-Type: text/plain\n\nvisible text\n' +
+            '--b c\nContent-Type: application/octet-stream; name=payload.exe\n\nMZ\n--b c--\n'
+    );
+    assert.strictEqual(email.html, undefined);
     assert.deepStrictEqual(email.attachments, []);
 });
 

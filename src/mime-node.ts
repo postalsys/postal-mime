@@ -197,6 +197,13 @@ export default class MimeNode {
 
         this.content = this.contentDecoder ? await this.contentDecoder.finalize(boundaryEnded) : null;
 
+        if (this.contentType.multipart && !this.childNodes.length && this.content && this.content.byteLength) {
+            // No line matched the boundary, so the decoder held the whole body and no
+            // preamble. Python keeps it as the payload (StartBoundaryNotFoundDefect). An
+            // empty body stays as it is, it would only add an empty text part
+            this.readAsPlainText();
+        }
+
         // The decoder buffers every body line it received, so keeping it around
         // retains a second copy of the content for the lifetime of the node.
         // Nothing reads it once the node is finished, so release it here.
@@ -211,6 +218,11 @@ export default class MimeNode {
         while (this.finalizedChildCount < this.childNodes.length) {
             await this.childNodes[this.finalizedChildCount++].finalize(boundaryEnded);
         }
+    }
+
+    readAsPlainText(): void {
+        this.contentType.parsed.value = 'text/plain';
+        this.contentType.multipart = false;
     }
 
     // Strip RFC 822 comments (parenthesized text) from structured header values.
@@ -690,8 +702,7 @@ export default class MimeNode {
             // not allow, has no parts to find, and its body used to be dropped without a
             // trace. RFC 2045 5.2 recommends reading an invalid Content-Type as plain text,
             // which is also what the body of such a message usually is
-            this.contentType.parsed.value = 'text/plain';
-            this.contentType.multipart = false;
+            this.readAsPlainText();
         }
 
         if (this.contentType.multipart) {
