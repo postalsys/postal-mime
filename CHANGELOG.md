@@ -1,5 +1,13 @@
 # Changelog
 
+## [4.3.1](https://github.com/postalsys/postal-mime/compare/v4.3.0...v4.3.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* accept a name that repeats the address in single quotes ([c901bf7](https://github.com/postalsys/postal-mime/commit/c901bf788b1aeb4f015b4b51ee227daa7c5e4c97))
+* read long non-ASCII addresses in linear time ([18eddce](https://github.com/postalsys/postal-mime/commit/18eddce553ccf9f366585877dcc050326a992367))
+
 ## [4.3.0](https://github.com/postalsys/postal-mime/compare/v4.2.2...v4.3.0) (2026-12-22)
 
 
