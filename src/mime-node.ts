@@ -61,6 +61,10 @@ const trimWsp = (str: string): string => {
     return str.slice(start, end);
 };
 
+// Whether a decoded body holds nothing but SP, HTAB and line breaks
+const isBlank = (content: ArrayBuffer | null): boolean =>
+    !content || new Uint8Array(content).every(c => isWsp(c) || c === 0x0d || c === 0x0a);
+
 // The start of a header field, the shape Python's header pattern reads: a field name of
 // printable ASCII other than the colon (RFC 5322 3.6.8 ftext), an empty one included, and
 // the colon itself, with the whitespace in between that processHeaders tolerates as well,
@@ -197,12 +201,28 @@ export default class MimeNode {
 
         this.content = this.contentDecoder ? await this.contentDecoder.finalize(boundaryEnded) : null;
 
+        // No delimiter line opened a part, a closing one at the most ended the multipart, so
+        // what was collected as the preamble is the whole body. It used to be dropped without a trace, while Python
+        // keeps it as the payload (StartBoundaryNotFoundDefect). A blank one holds nothing to
+        // keep and would only add an empty text to the message
+        if (this.contentType.multipart && !this.childNodes.length && !isBlank(this.content)) {
+            this.readAsPlainText();
+        }
+
         // The decoder buffers every body line it received, so keeping it around
         // retains a second copy of the content for the lifetime of the node.
         // Nothing reads it once the node is finished, so release it here.
         this.contentDecoder = null;
 
         this.state = 'finished';
+    }
+
+    // Turns a multipart that has no parts to find into a text part, so that its body is kept.
+    // RFC 2045 5.2 recommends reading an invalid Content-Type as plain text, which is also
+    // what the body of such a message usually is
+    readAsPlainText(): void {
+        this.contentType.parsed.value = 'text/plain';
+        this.contentType.multipart = false;
     }
 
     async finalizeChildNodes(boundaryEnded = false): Promise<void> {
@@ -687,11 +707,8 @@ export default class MimeNode {
 
         if (this.contentType.multipart && !boundary) {
             // A multipart without the boundary RFC 2046 5.1.1 requires, or with one it does
-            // not allow, has no parts to find, and its body used to be dropped without a
-            // trace. RFC 2045 5.2 recommends reading an invalid Content-Type as plain text,
-            // which is also what the body of such a message usually is
-            this.contentType.parsed.value = 'text/plain';
-            this.contentType.multipart = false;
+            // not allow, has no parts to find, and its body used to be dropped without a trace
+            this.readAsPlainText();
         }
 
         if (this.contentType.multipart) {

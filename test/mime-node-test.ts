@@ -1080,6 +1080,65 @@ test('MimeNode - a multipart without a boundary is read as plain text', async ()
     assert.strictEqual(nested.text, 'inner text\nempty boundary');
 });
 
+test('MimeNode - the body of a multipart without a single delimiter line is not lost', async () => {
+    const parse = (contentType: string, body: string) =>
+        PostalMime.parse(`Subject: s\r\nContent-Type: ${contentType}\r\n\r\n${body}`);
+
+    // the parts sit behind another boundary than the declared one, so none is found and
+    // the body is the text as sent
+    const mismatch = await parse(
+        'multipart/mixed; boundary=declared',
+        '--other\r\nContent-Type: text/html\r\n\r\n<p>hi</p>\r\n--other--\r\n'
+    );
+    assert.strictEqual(mismatch.text, '--other\nContent-Type: text/html\n\n<p>hi</p>\n--other--\n');
+    assert.strictEqual(mismatch.html, undefined);
+    assert.deepStrictEqual(mismatch.attachments, []);
+
+    // a message cut off inside the preamble, and one that only closes the multipart
+    assert.strictEqual((await parse('multipart/mixed; boundary=b', 'cut off')).text, 'cut off\n');
+    assert.strictEqual((await parse('multipart/mixed; boundary=b', 'only text\r\n--b--\r\n')).text, 'only text');
+
+    // the transfer encoding and charset of the multipart itself apply
+    const encoded = await parse(
+        'multipart/mixed; boundary=b; charset=koi8-r\r\nContent-Transfer-Encoding: base64',
+        '8NLJ18XU\r\n'
+    );
+    assert.strictEqual(encoded.text, 'Привет');
+
+    // declared an attachment, it stays one
+    const attached = await parse(
+        'multipart/mixed; boundary=b\r\nContent-Disposition: attachment; filename=a.txt',
+        'attached\r\n'
+    );
+    assert.strictEqual(attached.text, undefined);
+    assert.strictEqual(attached.attachments[0].filename, 'a.txt');
+});
+
+test('MimeNode - a nested multipart without a delimiter line leaves its siblings alone', async () => {
+    const withNested = (body: string) =>
+        PostalMime.parse(
+            'Content-Type: multipart/mixed; boundary=b\r\n\r\npreamble\r\n' +
+                '--b\r\nContent-Type: text/html\r\n\r\n<p>first</p>\r\n' +
+                `--b\r\nContent-Type: multipart/related; boundary=c\r\n\r\n${body}` +
+                '--b\r\nContent-Type: image/png\r\n\r\npng\r\n' +
+                '--b--\r\n'
+        );
+
+    const email = await withNested('nested body\r\n');
+    assert.strictEqual(email.text, '\nfirst\n\nnested body');
+    assert.strictEqual(email.html, '<p>first</p>\n<div>nested body</div>');
+    assert.strictEqual(email.attachments.length, 1);
+
+    // with nothing but whitespace in it there is no body to keep, and an html only message
+    // does not gain a text part
+    for (const blank of ['', '\r\n', ' \r\n\t\r\n\r\n', '--c--\r\n', '\r\n\r\n--c--\r\n']) {
+        const empty = await withNested(blank);
+        assert.strictEqual(empty.text, undefined, JSON.stringify(blank));
+        assert.strictEqual(empty.html, '<p>first</p>', JSON.stringify(blank));
+        assert.strictEqual(empty.attachments.length, 1, JSON.stringify(blank));
+    }
+});
+
 test('MimeNode - the line after a whitespace-only line is a header when it looks like one', async () => {
     // the same reading of "looks like a header" as processHeaders, whitespace before the
     // colon included, so a line does not switch from header to body because of what preceded
