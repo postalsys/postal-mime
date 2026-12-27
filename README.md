@@ -163,12 +163,17 @@ For projects using CommonJS (with `require()`), postal-mime resolves to its Comm
 const PostalMime = require('postal-mime');
 const { addressParser, decodeWords } = require('postal-mime');
 
-const email = await PostalMime.parse(`Subject: My awesome email 🤓
+// CommonJS modules have no top-level await
+async function main() {
+    const email = await PostalMime.parse(`Subject: My awesome email 🤓
 Content-Type: text/html; charset=utf-8
 
 <p>Hello world 😵‍💫</p>`);
 
-console.log(email.subject); // "My awesome email 🤓"
+    console.log(email.subject); // "My awesome email 🤓"
+}
+
+main().catch(console.error);
 ```
 
 <details>
@@ -181,7 +186,11 @@ import PostalMime = require('postal-mime');
 // or, with esModuleInterop
 // import PostalMime, { addressParser, decodeWords } from 'postal-mime';
 
-const email: PostalMime.Email = await PostalMime.parse(raw);
+async function getSubject(raw: PostalMime.RawEmail): Promise<string | undefined> {
+    const email: PostalMime.Email = await PostalMime.parse(raw);
+    return email.subject;
+}
+
 const addresses: PostalMime.Address[] = PostalMime.addressParser('Name <name@example.com>');
 ```
 
