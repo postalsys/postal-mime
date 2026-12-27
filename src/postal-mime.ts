@@ -452,7 +452,8 @@ export default class PostalMime {
             case 'text/calendar':
             case 'application/ics': {
                 if (node.contentType.parsed.params.method) {
-                    attachment.method = node.contentType.parsed.params.method.toString().toUpperCase().trim();
+                    // folded here for the same reason as the filename above
+                    attachment.method = foldLineBreaks(node.contentType.parsed.params.method).toUpperCase().trim();
                 }
 
                 // Enforce into unicode, ending in exactly one newline. The trailing

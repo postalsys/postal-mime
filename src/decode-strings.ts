@@ -546,8 +546,8 @@ export function hexNibble(c: number): number {
  *
  * A header value holds no line breaks. The raw value is folded when the headers are
  * processed, see processHeaders in mime-node.ts, an RFC 2047 encoded word is folded as it
- * is decoded, and an RFC 2231 filename is folded where the attachment is built. Otherwise a
- * decoded name, subject or filename written into a header of an outgoing message by the
+ * is decoded, and an RFC 2231 filename or calendar method is folded where the attachment is
+ * built. Otherwise a decoded value written into a header of an outgoing message by the
  * consumer ends the header early and starts another one with the rest of the value.
  *
  * The RFC 2231 percent decoder itself does not fold: it also produces the boundary, and a

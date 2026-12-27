@@ -727,6 +727,24 @@ test('a line break in an RFC 2231 filename is folded into a space', async () => 
     assert.strictEqual(email.attachments[0].filename, 'line break.txt');
 });
 
+test('a calendar method decoded from an RFC 2231 value holds no line break', async () => {
+    const parseMethod = async (contentType: string) => {
+        const email = await PostalMime.parse(
+            `Content-Type: ${contentType}\r\n\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n`
+        );
+        return email.attachments[0].method;
+    };
+
+    for (const lineBreak of ['%0D%0A', '%0A', '%0D', '%0A%0D%0A']) {
+        assert.strictEqual(await parseMethod(`text/calendar; method*=utf-8''reply${lineBreak}Bcc:x`), 'REPLY BCC:X');
+        // one at the end is trimmed with the rest of the whitespace
+        assert.strictEqual(await parseMethod(`application/ics; method*=utf-8''reply${lineBreak}`), 'REPLY');
+    }
+
+    // a line break split between two continuations is still one line break
+    assert.strictEqual(await parseMethod("text/calendar; method*0*=utf-8''reply%0D; method*1*=%0Ax"), 'REPLY X');
+});
+
 test('a line break in an RFC 2231 boundary still makes the boundary unmatchable', async () => {
     // Folding the boundary would turn a message that has no parts for any other parser into
     // one with parts here, and hand a scanner evasion to whoever hid them
