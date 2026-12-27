@@ -328,6 +328,40 @@ export function getDecoder(charset?: string | null): Decoder {
 
 const UTF16_ENCODINGS = new Set(['utf-16le', 'utf-16be']);
 
+// Encodings that raw header lines can not be read in. The parser finds the field names, the
+// addresses and the parameters in the decoded line, while a scanner or a DMARC verifier finds
+// them in the bytes, so the ASCII punctuation has to come out as it is in the line.
+//
+// In Shift_JIS, GBK, gb18030 and Big5 a `@` or a backslash can be the second byte of a
+// character. One lead byte in front of the backslash of `"x\" <victim@bank.example>, "<a@b.c>`
+// takes the escape away, and the entry names another mailbox than it does to everyone else.
+// The same trick on a Content-Type picks another boundary. UTF-16, ISO-2022-JP and the
+// replacement encoding do not keep ASCII either. The UTF-8 decoder strips a byte order mark,
+// which makes a header of a junk line, and a line that gets this far is not UTF-8 to begin
+// with. x-user-defined names no charset mail is written in.
+const NON_HEADER_ENCODINGS = new Set([
+    ...UTF16_ENCODINGS,
+    'shift_jis',
+    'gbk',
+    'gb18030',
+    'big5',
+    'iso-2022-jp',
+    'replacement',
+    'utf-8',
+    'x-user-defined'
+]);
+
+/**
+ * Finds the decoder for raw 8-bit header lines in a charset the caller names
+ *
+ * @param charset Charset label, the same ones as in a Content-Type are known
+ * @return The decoder, or null when the charset is unknown or can not be used for headers
+ */
+export function getHeaderDecoder(charset: string): Decoder | null {
+    const decoder = findDecoder(charset);
+    return decoder && !NON_HEADER_ENCODINGS.has(decoder.encoding) ? decoder : null;
+}
+
 // The label of UTF-16 that leaves the byte order to the bytes, which a byte order mark
 // then decides, as it does for Python's utf-16 codec and for iconv-lite. The labels that
 // name the order, utf-16le and utf-16be, are read as they say whatever mark the bytes
@@ -408,11 +442,16 @@ export function isUtf8(bytes: Uint8Array): boolean {
  *
  * @param bytes Bytes to decode
  * @param utf8 The UTF-8 decoder to use, header lines bring one that keeps a BOM
+ * @param legacy The decoder to use in place of windows-1252, see getHeaderDecoder
  * @return Decoded text
  */
-export function decodeUtf8OrWindows1252(bytes: Uint8Array | ArrayBuffer, utf8 = utf8Decoder): string {
+export function decodeUtf8OrWindows1252(
+    bytes: Uint8Array | ArrayBuffer,
+    utf8 = utf8Decoder,
+    legacy = getDecoder('windows-1252')
+): string {
     const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    return isUtf8(view) ? utf8.decode(view) : getDecoder('windows-1252').decode(view);
+    return isUtf8(view) ? utf8.decode(view) : legacy.decode(view);
 }
 
 /**

@@ -27,9 +27,9 @@ type ContentDecoder = PassThroughDecoder | Base64Decoder | QPDecoder;
 // parser skips into a genuine header, which is how a second `From:` gets smuggled past
 // anything that inspects the raw message.
 //
-// Raw 8-bit header text is UTF-8 (RFC 6532), and a line that is not is legacy mail in a
-// single byte charset, read as windows-1252 rather than as replacement characters, see
-// decodeUtf8OrWindows1252.
+// Raw 8-bit header text is UTF-8 (RFC 6532), and a line that is not is legacy mail,
+// read as windows-1252, or as the headerCharset option says, rather than as replacement
+// characters, see decodeUtf8OrWindows1252.
 const headerDecoder = new TextDecoder('utf-8', { ignoreBOM: true });
 
 // number of pieces decodeFlowedText collects before joining them
@@ -771,7 +771,7 @@ export default class MimeNode {
                     throw createError('EMAXHEADERSIZE', `Maximum header size of ${maxHeadersSize} bytes exceeded`);
                 }
 
-                const text = decodeUtf8OrWindows1252(line, headerDecoder);
+                const text = decodeUtf8OrWindows1252(line, headerDecoder, this.postalMime.legacyHeaderDecoder);
 
                 // A line that is neither a header field nor a fold ends the headers, as it
                 // does for Python and for an MTA that stores the header block on its own,

@@ -1,7 +1,9 @@
 import { Buffer } from 'node:buffer';
 import test from 'node:test';
 import assert from 'node:assert';
-import PostalMime from '../src/postal-mime.js';
+import PostalMime, { decodeWords } from '../src/postal-mime.js';
+import { ENCODING_LABELS, getHeaderDecoder } from '../src/decode-strings.js';
+import type { Decoder } from '../src/decode-strings.js';
 import type { PostalMimeOptions } from '../src/postal-mime.js';
 import { attachmentBytes } from './helpers.js';
 
@@ -1062,6 +1064,94 @@ test('MimeNode - a raw 8-bit header that is not UTF-8 is read as windows-1252', 
     assert.strictEqual(email.from!.name, 'Jörg');
     // a line that is UTF-8 is still UTF-8, the fallback is decided line by line
     assert.strictEqual(email.headers[2].value, 'café');
+});
+
+// Raw messages in a legacy charset, one character of the string for each byte
+const raw = (bytes: string) => Buffer.from(bytes, 'latin1');
+
+// the word for hello in Russian, encoded as koi8-r
+const KOI8_HELLO = '\xf0\xd2\xc9\xd7\xc5\xd4';
+
+test('headerCharset - names the charset of header lines that are not UTF-8', async () => {
+    const mail = raw(
+        `Subject: ${KOI8_HELLO}\r\n ${KOI8_HELLO}\r\nFrom: ${KOI8_HELLO} <a@b.c>\r\n` +
+            'X-Utf8: caf\xc3\xa9\r\nX-Word: =?iso-8859-1?Q?caf=E9?=\r\n' +
+            `Content-Type: text/plain; charset=iso-8859-1\r\n\r\ncaf\xe9`
+    );
+    const email = await PostalMime.parse(mail, { headerCharset: 'koi8-r' });
+    assert.strictEqual(email.subject, 'Привет Привет');
+    assert.strictEqual(email.from!.name, 'Привет');
+    assert.strictEqual(email.from!.address, 'a@b.c');
+    assert.strictEqual(email.headerLines[0].line, 'Subject: Привет\n Привет');
+    // UTF-8 is still UTF-8, and what names its own charset is not touched
+    assert.strictEqual(email.headers[2].value, 'café');
+    assert.strictEqual(decodeWords(email.headers[3].value), 'café');
+    assert.strictEqual(email.text, 'café\n');
+
+    // without the option, and for the next parser, windows-1252 stays the fallback
+    assert.strictEqual((await PostalMime.parse(mail)).from!.name, 'ðÒÉ×ÅÔ');
+});
+
+test('headerCharset - applies to the headers of parts and of inline forwards', async () => {
+    const email = await PostalMime.parse(
+        raw(
+            'Content-Type: multipart/mixed; boundary=b\r\n\r\n' +
+                `--b\r\nContent-Type: message/rfc822\r\n\r\nSubject: ${KOI8_HELLO}\r\n\r\nforward\r\n` +
+                `--b\r\nContent-Type: image/png; name="${KOI8_HELLO}.png"\r\n\r\npng\r\n--b--\r\n`
+        ),
+        { headerCharset: 'koi8-r' }
+    );
+    assert.ok(email.text!.includes('Привет'));
+    assert.strictEqual(email.attachments[0].filename, 'Привет.png');
+});
+
+test('headerCharset - every charset it takes leaves the syntax of a line alone', async () => {
+    const encodings = new Map<string, Decoder>();
+    for (const label of ENCODING_LABELS) {
+        const decoder = getHeaderDecoder(label);
+        if (decoder) {
+            encodings.set(decoder.encoding, decoder);
+        }
+    }
+    assert.ok(encodings.has('koi8-r') && encodings.has('euc-jp') && encodings.has('euc-kr'));
+
+    // every high byte, and the two byte prefix of the three byte characters of EUC-JP
+    const prefixes: number[][] = [];
+    for (let lead = 0x80; lead <= 0xff; lead++) {
+        prefixes.push([lead], [0x8f, lead]);
+    }
+
+    for (const [encoding, decoder] of encodings) {
+        for (let c = 0x20; c < 0x7f; c++) {
+            const char = String.fromCharCode(c);
+            assert.strictEqual(decoder.decode(Uint8Array.of(c)), char, `${encoding} ${c}`);
+            if (/[a-z]/i.test(char)) {
+                // may be the second byte of a character in EUC-KR, but is no syntax
+                continue;
+            }
+            for (const prefix of prefixes) {
+                const text = decoder.decode(Uint8Array.of(...prefix, c));
+                // the character is still there, and what is in front of it did not vanish or
+                // turn into ASCII, which would make a header of a line that is none
+                assert.ok(text.endsWith(char) && text.charCodeAt(0) > 0x7f, `${encoding} ${prefix} ${c}`);
+            }
+        }
+    }
+});
+
+test('headerCharset - a high byte does not move an address or a boundary', async () => {
+    // Read in Shift_JIS, 0x83 0x5C is one character and the quoted name ends right after it,
+    // which made the sender victim@bank.example and the boundary A
+    const mail = raw(
+        'From: "x\x83\\" <victim@bank.example>, "<a@b.c>\r\n' +
+            'Content-Type: multipart/mixed; x="\x83\\"; boundary=A; y="; boundary=B\r\n\r\n' +
+            '--A\r\n\r\nbehind A\r\n--A--\r\n--B\r\n\r\nbehind B\r\n--B--\r\n'
+    );
+    for (const headerCharset of [undefined, 'koi8-r', 'euc-jp', 'euc-kr']) {
+        const email = await PostalMime.parse(mail, { headerCharset });
+        assert.strictEqual(email.from!.address, 'a@b.c', headerCharset);
+        assert.strictEqual(email.text, 'behind B', headerCharset);
+    }
 });
 
 test('MimeNode - a multipart without a boundary is read as plain text', async () => {

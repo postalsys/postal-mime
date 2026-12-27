@@ -54,6 +54,46 @@ test('Errors - an unknown attachment encoding throws from the constructor', asyn
     assert.strictEqual(email.subject, 'test');
 });
 
+test('Errors - a headerCharset that can not be used for headers throws from the constructor', async () => {
+    const unusable: unknown[] = [
+        '',
+        'no-such-charset',
+        42,
+        {},
+        // the UTF-8 decoder strips a byte order mark, which would make a header of a junk line
+        'utf-8',
+        'UTF8',
+        // a `@` or a backslash can be the second byte of a character
+        'shift_jis',
+        'cp932',
+        'gbk',
+        'gb2312',
+        'gb18030',
+        'big5',
+        // ASCII bytes do not decode to themselves
+        'utf-16',
+        'utf-16le',
+        'utf-16be',
+        'iso-2022-jp',
+        'cp50220',
+        'iso-2022-kr',
+        'hz-gb-2312',
+        'x-user-defined'
+    ];
+    for (const headerCharset of unusable) {
+        assert.throws(
+            () => new PostalMime({ headerCharset: headerCharset as any }),
+            { name: 'TypeError', code: 'EINVALIDOPTION' },
+            String(headerCharset)
+        );
+    }
+    await rejectsWith('EINVALIDOPTION', 'TypeError', simple, { headerCharset: 'utf-8' });
+
+    for (const headerCharset of [undefined, null, 'koi8-r', 'KOI8-R', 'euc-jp', 'euc-kr', 'windows-1252']) {
+        assert.doesNotThrow(() => new PostalMime({ headerCharset: headerCharset as any }), String(headerCharset));
+    }
+});
+
 test('Errors - unsupported input types are EINVALIDINPUT TypeErrors', async () => {
     await rejectsWith('EINVALIDINPUT', 'TypeError', 42 as any);
     await rejectsWith('EINVALIDINPUT', 'TypeError', { length: 4 } as any);

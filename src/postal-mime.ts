@@ -2,7 +2,15 @@ import MimeNode from './mime-node.js';
 import BoundaryStack from './boundary-stack.js';
 import { textToHtml, htmlToText, formatTextHeader, formatHtmlHeader } from './text-format.js';
 import addressParser from './address-parser.js';
-import { decodeWords, foldLineBreaks, textEncoder, blobToArrayBuffer } from './decode-strings.js';
+import {
+    decodeWords,
+    foldLineBreaks,
+    getDecoder,
+    getHeaderDecoder,
+    textEncoder,
+    blobToArrayBuffer
+} from './decode-strings.js';
+import type { Decoder } from './decode-strings.js';
 import { base64ArrayBuffer } from './base64-encoder.js';
 import { createError } from './errors.js';
 import { getOtp } from './otp-token.js';
@@ -53,6 +61,20 @@ function parseAttachmentEncoding(value: unknown): AttachmentEncoding {
         throw createError('EINVALIDOPTION', `Unknown attachment encoding ${encoding}`);
     }
     return encoding as AttachmentEncoding;
+}
+
+// An unusable charset is rejected rather than ignored: falling back to windows-1252 would
+// return garbled headers with nothing to tell the caller that the option did not apply
+function parseHeaderCharset(value: unknown): Decoder {
+    if (value === undefined || value === null) {
+        return getDecoder('windows-1252');
+    }
+
+    const decoder = typeof value === 'string' ? getHeaderDecoder(value) : null;
+    if (!decoder) {
+        throw createError('EINVALIDOPTION', 'headerCharset must be a charset that raw headers can be read in');
+    }
+    return decoder;
 }
 
 // the inline text parts a message body is assembled from, see isInlineTextNode
@@ -176,6 +198,8 @@ export default class PostalMime {
     // shared with every nested parser, see the constructor
     /** @internal */ limits: Limits;
     /** @internal */ counters: LimitCounters;
+    // reads the header lines that are not UTF-8, see the headerCharset option
+    /** @internal */ legacyHeaderDecoder: Decoder;
     /** @internal */ root: MimeNode;
     /** @internal */ currentNode: MimeNode;
     /** @internal */ boundaries: BoundaryStack;
@@ -221,6 +245,7 @@ export default class PostalMime {
         // Set before the root part is created, since the root is counted and checked too
         this.limits = parent ? parent.limits : parseLimits(this.options);
         this.counters = parent ? parent.counters : { headerSize: 0, partCount: 0, forwardedAddresses: 0 };
+        this.legacyHeaderDecoder = parent ? parent.legacyHeaderDecoder : parseHeaderCharset(this.options.headerCharset);
 
         this.root = this.currentNode = new MimeNode({ postalMime: this });
         this.boundaries = new BoundaryStack();
@@ -367,7 +392,8 @@ export default class PostalMime {
         const subParser = new PostalMime(
             {
                 // Options that decide how a part is classified stay with the parser that
-                // was configured, the limits and their counters come from this parser.
+                // was configured, the limits, their counters and the header charset come
+                // from this parser.
                 // Attachments are encoded by the parent parser, so raw buffers are kept here.
                 attachmentEncoding: 'arraybuffer'
             },
