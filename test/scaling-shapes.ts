@@ -124,6 +124,13 @@ export const SHAPES: Shape[] = [
     { name: 'comments inside an angle bracket address', size: 1000, build: n => to('<' + 'a(c)'.repeat(n) + '@d>') },
     { name: 'quoted strings back to back', size: 1000, build: n => to('"a"'.repeat(n) + ' <u@d>') },
     { name: 'whitespace and commas', size: 1000, build: n => to(' ,'.repeat(n)) },
+    {
+        name: 'combining marks in a domain',
+        size: 1000,
+        // four bytes each, together they have to stay under maxHeadersSize
+        max: 400000,
+        build: n => to('<a@' + '\u0301\u0316'.repeat(n) + '.test>')
+    },
 
     // structured headers
     {

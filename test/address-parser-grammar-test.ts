@@ -416,7 +416,9 @@ describe('addressparser grammar', () => {
             'a@example.com\u3002',
             'a@\u3002example.com',
             'a@example\u3002\u3002com',
-            'a@\u3002'
+            'a@\u3002',
+            // composes to a single character, but still holds an angle bracket
+            'a@b\uff1c\u0338.example'
         ]) {
             assert.deepStrictEqual(addressparser(input), [{ address: '', name: input }], JSON.stringify(input));
         }
@@ -449,7 +451,10 @@ describe('addressparser grammar', () => {
             [':', ';)', 200000],
             ['a@b (', '\\', 400000],
             ['', '@[1', 200000],
-            ['', 'a . ', 200000]
+            ['', 'a . ', 200000],
+            // runs of combining marks that normalize() has to sort
+            ['a@', '\u0301\u0316', 200000],
+            ['a@', '\u0301\uff9e', 200000]
         ] as [string, string, number][]) {
             const started = Date.now();
             addressparser(prefix + unit.repeat(count));
