@@ -1,5 +1,19 @@
 # Changelog
 
+## [4.4.0](https://github.com/postalsys/postal-mime/compare/v4.3.1...v4.4.0) (2026-12-28)
+
+
+### Features
+
+* add the headerCharset option for raw 8-bit headers ([9974053](https://github.com/postalsys/postal-mime/commit/997405389b848b722898c2b0bfdaedfd95651e8e)), closes [#125](https://github.com/postalsys/postal-mime/issues/125)
+
+
+### Bug Fixes
+
+* convert long text and html parts in slices ([#134](https://github.com/postalsys/postal-mime/issues/134)) ([cda4128](https://github.com/postalsys/postal-mime/commit/cda41286f0cfbd9bea51e784d7921fcc0daef0a6))
+* fold line breaks out of an RFC 2231 calendar method ([d09037c](https://github.com/postalsys/postal-mime/commit/d09037cdd7addeb1207f8050dea0ce933e57224d))
+* keep the body of a multipart whose boundary matches no line ([75c32c6](https://github.com/postalsys/postal-mime/commit/75c32c611beb0e6f59b1c6d4b1f5e65c6e2eafee)), closes [#126](https://github.com/postalsys/postal-mime/issues/126)
+
 ## [4.3.1](https://github.com/postalsys/postal-mime/compare/v4.3.0...v4.3.1) (2026-12-27)
 
 
