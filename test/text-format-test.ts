@@ -532,3 +532,26 @@ test('formatHtmlHeader - a mailto address is percent encoded in runs', () => {
     assert.ok(formatHtmlHeader({ from: { name: 'A', address: 'a@b' } }).includes('href="mailto:a@b"'));
     assert.ok(formatHtmlHeader({ from: { name: 'A', address: '' } }).includes('href="mailto:"'));
 });
+
+test('escapeHtml and decodeHTMLEntities - long input converts like short input', () => {
+    // long input is processed in slices, move the pattern over every offset a cut can fall on
+    const text = `a<b>&amp;"c"'d'?\u{1f600}`;
+    const escaped = escapeHtml(text);
+    const entities = '&amp;&#x1F600;&unknown;&copy &#8364;x';
+    const decoded = decodeHTMLEntities(entities);
+    const count = 6000;
+
+    for (let offset = 0; offset < entities.length; offset++) {
+        const pad = 'x'.repeat(offset);
+        assert.ok(escapeHtml(pad + text.repeat(count)) === pad + escaped.repeat(count), `escape at ${offset}`);
+        assert.ok(
+            decodeHTMLEntities(pad + entities.repeat(count)) === pad + decoded.repeat(count),
+            `decode at ${offset}`
+        );
+    }
+
+    // no entity to cut in front of
+    const plain = 'x'.repeat(300 * 1024);
+    assert.ok(decodeHTMLEntities(plain) === plain);
+    assert.ok(decodeHTMLEntities('&amp;' + plain) === '&' + plain);
+});

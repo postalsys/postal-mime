@@ -36,7 +36,49 @@ const C1_ENTITY_REPLACEMENTS = new Map<number, number>([
     [0x9f, 0x0178]
 ]);
 
+// How much text is handed to String#replace at a time, see replaceInSlices
+const REPLACE_SLICE_LENGTH = 64 * 1024;
+
+/**
+ * Runs a replacement over a long string one slice at a time. The result is the same.
+ *
+ * String#replace with a callback keeps a record of every match until it is done, so a text
+ * part of 24 MB of `<` held over a gigabyte of heap. All of it is allocated inside the one
+ * call too, where a worker thread that reaches its heap limit can not be ended on its own
+ * and takes the process down with it.
+ *
+ * @param str String to process
+ * @param replace Replaces the matches in one slice
+ * @param boundary A character that can only be at the start of a match, slices are cut in
+ *   front of it. Not needed if every match is a single character
+ * @return Processed string
+ */
+function replaceInSlices(str: string, replace: (slice: string) => string, boundary?: string): string {
+    if (str.length <= REPLACE_SLICE_LENGTH) {
+        return replace(str);
+    }
+
+    const output: string[] = [];
+    let start = 0;
+    while (start < str.length) {
+        let end = start + REPLACE_SLICE_LENGTH;
+        if (boundary && end < str.length) {
+            end = str.indexOf(boundary, end);
+        }
+        if (end < 0 || end > str.length) {
+            end = str.length;
+        }
+        output.push(replace(str.slice(start, end)));
+        start = end;
+    }
+    return output.join('');
+}
+
 export function decodeHTMLEntities(str: string): string {
+    return replaceInSlices(str, decodeEntitiesInSlice, '&');
+}
+
+function decodeEntitiesInSlice(str: string): string {
     return str.replace(/&(#\d+|#x[a-f0-9]+|[a-z]+\d*);?/gi, (match: string, entity: string) => {
         if (typeof htmlEntities[match] === 'string') {
             return htmlEntities[match];
@@ -83,8 +125,14 @@ export function decodeHTMLEntities(str: string): string {
 // two uppercase hex digits of a value below 256
 const hexByte = (value: number): string => value.toString(16).toUpperCase().padStart(2, '0');
 
+// What each special character is written as, so that a match allocates nothing
+const HTML_REPLACEMENTS = new Map<string, string>([['\n', '<br />']]);
+for (const c of '<>"\'?&') {
+    HTML_REPLACEMENTS.set(c, '&#x' + hexByte(c.charCodeAt(0)) + ';');
+}
+
 export function escapeHtml(str: string): string {
-    return str.trim().replace(/[<>"'?&]/g, c => '&#x' + hexByte(c.charCodeAt(0)) + ';');
+    return replaceInSlices(str.trim(), slice => slice.replace(/[<>"'?&]/g, c => HTML_REPLACEMENTS.get(c)!));
 }
 
 // The characters an address may carry into a mailto URL as they are (RFC 6068 2:
@@ -109,7 +157,8 @@ function encodeMailto(address: string): string {
 }
 
 export function textToHtml(str: string): string {
-    let html = escapeHtml(str).replace(/\n/g, '<br />');
+    // escapes like escapeHtml, and breaks the lines in the same pass
+    const html = replaceInSlices(str.trim(), slice => slice.replace(/[<>"'?&\n]/g, c => HTML_REPLACEMENTS.get(c)!));
     return '<div>' + html + '</div>';
 }
 
