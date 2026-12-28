@@ -383,3 +383,30 @@ test('lines that nearly match every open boundary cost no more than other lines'
     const control = await fastest(`xx${prefix}_NOMATCH\r\n`);
     assert.ok(nearMiss < control * 4 + 20, `near-miss lines took ${nearMiss}ms, other lines ${control}ms`);
 });
+
+for (const [name, plain, html] of [
+    ['text', "lines('<')", "'<p>x</p>'"],
+    ['html', "'x'", "lines('&amp;')"]
+]) {
+    test(`a long ${name} part is converted to the other format in memory that follows its length`, () => {
+        // A replace callback over the whole part held a record of every match, over a
+        // gigabyte for this text. Runs the built package in a child process, since the
+        // heap limit is per process
+        const script = `
+            const { default: PostalMime } = await import('postal-mime');
+            const lines = str => (str.repeat(76 / str.length) + '\\r\\n').repeat(320000);
+            const email = await PostalMime.parse([
+                'Content-Type: multipart/mixed; boundary=x', '',
+                '--x', 'Content-Type: text/plain', '', ${plain},
+                '--x', 'Content-Type: text/html', '', ${html},
+                '--x--'
+            ].join('\\r\\n'));
+            if (!email.text || !email.html) throw new Error('missing content');
+        `;
+        const result = spawnSync(process.execPath, ['--max-old-space-size=512', '--input-type=module', '-e', script], {
+            cwd: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'),
+            encoding: 'utf8'
+        });
+        assert.strictEqual(result.status, 0, result.stderr);
+    });
+}
